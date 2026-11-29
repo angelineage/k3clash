@@ -160,7 +160,15 @@ running() {
 # ---------- 插件互斥 ----------
 # k3xray 与本插件都接管代理端口与 DNS，同时运行必然冲突
 xray_running() {
-    ps w 2>/dev/null | grep -v grep | grep -q "koolshare/k3xray/"
+    # 精确匹配：进程 argv[0] 必须恰为 xray 二进制路径。
+    # 不用 ps|grep：k3xray 的 hook.sh/live-metrics.sh 守护及任何包含该路径
+    # 字样的诊断命令行都会被撞上造成互斥误报。
+    local d
+    for d in /proc/[0-9]*; do
+        [ "$(tr '\000' '\n' < "$d/cmdline" 2>/dev/null | head -n 1)" = \
+            "/koolshare/k3xray/xray" ] && return 0
+    done
+    return 1
 }
 
 # /proc/net/tcp 十六进制端口探测（避免 netstat）
