@@ -1,0 +1,695 @@
+(function () {
+    "use strict";
+
+    const messages = {
+        internal: "插件内部错误，详见内核日志。",
+        storage: "设置写入失败。",
+        url: "订阅地址须以 http:// 或 https:// 开头。",
+        invalid: "输入包含非法字符（引号 / 反引号 / 反斜杠 / 换行）。",
+        secret: "密钥须为 6-63 位字母或数字，或留空沿用。",
+        mode: "工作模式无效。",
+        ap: "AP/中继模式下不允许透明代理（gateway），请改用 SOCKS 或自动。",
+        conflict: "检测到 k3xray 正在运行，两者互斥。请先停用 k3xray 再启用 K3 Clash。",
+        notfound: "条目不存在，请刷新后重试。",
+        restart: "设置已保存，但内核重启失败，详见内核日志。",
+        start: "内核启动失败，详见内核日志。",
+        notrun: "内核未运行，请先启用代理。",
+        nosub: "当前配置不是订阅。",
+        provider: "订阅拉取失败，请检查地址与路由器连通性。",
+        yaml: "YAML 无效：内核无法解析该配置（保留原配置不变）。",
+        upload: "上传失败，请检查网络连接后重试。"
+    };
+
+    // 这些动作可能触发内核重启，给足超时
+    const SLOW_ACTIONS = ["toggle", "sub-update", "sub-add", "sub-del", "sub-use",
+        "yaml-import", "yaml-edit", "yaml-del", "yaml-use", "save-mode", "save-secret"];
+
+    const element = id => document.getElementById(id);
+
+    async function rpc(action, ...args) {
+        const request = {
+            id: Math.floor(Math.random() * 900000) + 100000,
+            method: "k3clash_api.sh",
+            params: [action, ...args],
+            fields: {}
+        };
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(),
+            SLOW_ACTIONS.includes(action) ? 150000 : 25000);
+        try {
+            const response = await fetch("/_api/", {
+                method: "POST", cache: "no-store", credentials: "same-origin",
+                headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+                body: JSON.stringify(request), signal: controller.signal
+            });
+            if (!response.ok) throw new Error("软件中心请求失败，请刷新页面或重新登录。");
+            const { result } = await response.json();
+            if (typeof result !== "string") throw new Error(messages.internal);
+            const data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(result), char => char.charCodeAt(0))));
+            if (!data.ok) {
+                let message = messages[data.error] || messages.internal;
+                if (data.reason) message += "\n内核报错：" + data.reason;
+                throw new Error(message);
+            }
+            return data;
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+
+    function feedback(message, error = false) {
+        const node = element("feedback");
+        node.textContent = message;
+        node.classList.toggle("error", error);
+    }
+
+    function busy(label) {
+        feedback(label);
+    }
+
+    let status = null;
+
+    function modeLabel(value) {
+        return { auto: "自动", socks: "仅 SOCKS", gateway: "网关透明代理" }[value] || value;
+    }
+
+    function fmtBytes(size) {
+        const n = Number(size) || 0;
+        if (n >= 1048576) return (n / 1048576).toFixed(2) + " MB";
+        if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+        return n + " B";
+    }
+
+    function fmtTime(unix) {
+        const n = Number(unix) || 0;
+        if (!n) return "";
+        const d = new Date(n * 1000);
+        const pad = v => String(v).padStart(2, "0");
+        return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+            " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+    }
+
+    function render() {
+        if (!status) return;
+        const running = status.running;
+        const enabled = status.enabled;
+        const active = status.active || {};
+        const subActive = active.type === "sub";
+        const stateText = element("status-text");
+        const statusNode = element("status");
+        if (running) {
+            statusNode.dataset.state = "running";
+            stateText.textContent = "内核运行中 · " + modeLabel(status.effective);
+        } else if (enabled) {
+            statusNode.dataset.state = "failed";
+            stateText.textContent = status.error === "config"
+                ? "配置有误，内核未能启动（见日志）" : "内核未运行（见日志）";
+        } else {
+            statusNode.dataset.state = "waiting";
+            stateText.textContent = "代理停用";
+        }
+        // 状态行右侧显示当前配置名（未启用/无配置时隐藏），点击跳转到配置管理
+        const cfgWrap = element("status-config");
+        const cfgName = element("status-config-name");
+        const showCfg = (running || enabled) && !!active.name;
+        cfgWrap.hidden = !showCfg;
+        cfgName.textContent = showCfg ? active.name : "";
+
+        const badge = element("workmode-badge");
+        const modeState = running ? status.effective : (enabled ? status.effective : "off");
+        badge.dataset.state = modeState;
+        const badgeText = modeState === "off" ? "停用" : modeLabel(modeState);
+        badge.textContent = badgeText;
+
+        element("plugin-version").textContent = "插件 " + (status.plugin || "…");
+        element("core-version").textContent = "内核 " + (status.core || "…");
+
+        const host = status.lan_ip || window.location.hostname;
+        element("endpoint-mixed").textContent = host + ":" + status.ports.mixed;
+        element("endpoint-controller").textContent = host + ":" + status.ports.controller;
+        element("endpoint-geo").textContent = "GEOIP CN（内置）";
+
+        const isRouter = status.router_mode === "gateway";
+        for (const btn of element("proxy-mode").querySelectorAll(".seg-btn")) {
+            const locked = btn.dataset.mode === "gateway" && !isRouter;
+            btn.disabled = locked;
+            btn.title = locked ? "AP/中继模式下透明代理不可用，请使用 SOCKS 或自动" : "";
+            btn.classList.toggle("selected", btn.dataset.mode === (status.mode || "auto"));
+        }
+
+        const enable = element("enabled");
+        enable.disabled = false;
+        enable.checked = enabled;
+
+        for (const id of ["sub-name", "sub-url", "sub-add", "secret", "save-secret",
+            "yaml-pick", "yaml-import",
+            "btn-add-sub", "btn-add-yaml"]) {
+            element(id).disabled = false;
+        }
+        for (const btn of element("proxy-mode").querySelectorAll(".seg-btn"))
+            if (!btn.disabled) btn.disabled = false;
+        // 当前密钥直接显示在输入框里（新用户装完即可照抄进 zashboard）；
+        // 输入框聚焦或已有未保存输入时不覆盖
+        const secretInput = element("secret");
+        if (document.activeElement !== secretInput && !secretInput.dataset.dirty) {
+            secretInput.value = status.secret || "";
+        }
+
+        renderConfigs();
+
+        setTicker(status.last_log);
+
+        element("guide-socks-host").textContent = host;
+        element("guide-socks-port").textContent = status.ports.mixed;
+        element("guide-gw-host").textContent = host;
+        element("guide-gateway-warn").hidden = status.router_mode !== "ap";
+        element("guide-socks").hidden = modeState !== "socks";
+        element("guide-gateway").hidden = modeState !== "gateway";
+        element("guide-off").hidden = modeState !== "off";
+
+        const panelUrl = "http://" + window.location.hostname + ":" + status.ports.controller + "/ui/";
+        const panelLink = element("zashboard-url");
+        const panelHint = element("zashboard-hint");
+        panelLink.textContent = running ? "外部管理面板" : "—";
+        panelHint.hidden = !running;
+        if (running) {
+            panelLink.href = panelUrl;
+            panelLink.title = panelUrl;
+        } else {
+            panelLink.removeAttribute("href");
+        }
+    }
+
+    // ---------- 滚动日志条（标题栏下方，显示最新一条插件日志） ----------
+
+    function setTicker(text) {
+        const node = element("ticker-text");
+        const next = text || "暂无插件日志";
+        if (node.textContent === next) return;
+        const fresh = node.cloneNode(false);
+        fresh.textContent = next;
+        node.replaceWith(fresh);
+    }
+
+    // ---------- 配置列表（订阅 + 本地 YAML） ----------
+
+    function renderConfigs() {
+        const list = element("config-list");
+        list.textContent = "";
+        const rows = [];
+        for (const s of status.subs || []) {
+            rows.push({ type: "sub", id: s.id, name: s.name, meta: s.url });
+        }
+        for (const y of status.yamls || []) {
+            rows.push({
+                type: "yaml", id: y.id,
+                name: y.name || "YAML " + y.id,
+                meta: fmtBytes(y.size) + (y.time ? " · " + fmtTime(y.time) : "")
+            });
+        }
+        element("config-empty").hidden = rows.length > 0;
+        for (const row of rows) {
+            const item = document.createElement("div");
+            item.className = "cfg-row";
+            const isActive = status.active.type === row.type && status.active.id === row.id;
+            if (isActive) item.classList.add("is-active");
+
+            const typeBadge = document.createElement("span");
+            typeBadge.className = "mode-badge";
+            typeBadge.dataset.state = row.type === "sub" ? "socks" : "gateway";
+            typeBadge.textContent = row.type === "sub" ? "订阅" : "YAML";
+
+            const main = document.createElement("div");
+            main.className = "cfg-main";
+            const name = document.createElement("span");
+            name.className = "cfg-name";
+            name.textContent = row.name || "未命名";
+            const meta = document.createElement("span");
+            meta.className = "cfg-meta";
+            meta.textContent = row.meta;
+            meta.title = row.meta;
+            main.append(name, meta);
+
+            item.append(typeBadge, main);
+
+            if (isActive) {
+                const tag = document.createElement("span");
+                tag.className = "cfg-active";
+                tag.textContent = "使用中";
+                item.append(tag);
+                // 使用中的订阅可直接更新（内核内置 provider 一键拉取）
+                if (row.type === "sub" && status.running) {
+                    const upd = document.createElement("button");
+                    upd.type = "button";
+                    upd.textContent = "更新";
+                    upd.addEventListener("click", async () => {
+                        busy("正在向订阅源拉取节点…");
+                        upd.disabled = true;
+                        try {
+                            const data = await rpc("sub-update");
+                            await refresh();
+                            feedback("订阅已更新：" + data.nodes + " 个节点。");
+                        } catch (error) {
+                            upd.disabled = false;
+                            feedback(error.message, true);
+                        }
+                    });
+                    item.append(upd);
+                }
+            } else {
+                const use = document.createElement("button");
+                use.type = "button";
+                use.textContent = "使用";
+                use.addEventListener("click", async () => {
+                    busy(row.type === "sub" ? "切换订阅并重启内核…" : "切换 YAML 并重启内核…");
+                    try {
+                        await rpc(row.type === "sub" ? "sub-use" : "yaml-use", row.id);
+                        await refresh();
+                        await loadLog(true);
+                        feedback("已切换配置。");
+                    } catch (error) {
+                        feedback(error.message, true);
+                        await refresh();
+                    }
+                });
+                item.append(use);
+            }
+
+            // YAML 行：编辑 / 导出
+            if (row.type === "yaml") {
+                const edit = document.createElement("button");
+                edit.type = "button";
+                edit.textContent = "编辑";
+                edit.addEventListener("click", () => openEditor(row));
+                item.append(edit);
+
+                const exp = document.createElement("button");
+                exp.type = "button";
+                exp.textContent = "导出";
+                exp.addEventListener("click", async () => {
+                    busy("读取 YAML…");
+                    try {
+                        const data = await rpc("yaml-get", row.id);
+                        const blob = new Blob([data.content || ""],
+                            { type: "text/yaml;charset=utf-8" });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = url;
+                        a.download = (row.name || "config").replace(/[\\/:*?"<>|]/g, "_") + ".yaml";
+                        document.body.append(a);
+                        a.click();
+                        a.remove();
+                        setTimeout(() => URL.revokeObjectURL(url), 3000);
+                        feedback("已导出「" + a.download + "」。");
+                    } catch (error) {
+                        feedback(error.message, true);
+                    }
+                });
+                item.append(exp);
+            }
+
+            const del = document.createElement("button");
+            del.type = "button";
+            del.textContent = "删除";
+            del.addEventListener("click", async () => {
+                if (!window.confirm("确定删除「" + (row.name || row.id) + "」？当前使用的配置删除后恢复直连。")) return;
+                busy("删除配置…");
+                try {
+                    await rpc(row.type === "sub" ? "sub-del" : "yaml-del", row.id);
+                    await refresh();
+                    await loadLog();
+                    feedback("已删除。");
+                } catch (error) {
+                    feedback(error.message, true);
+                    await refresh();
+                }
+            });
+            item.append(del);
+
+            list.append(item);
+        }
+    }
+
+    // ---------- YAML 导入（文件 / 粘贴都走 /_upload 通道） ----------
+
+    function uploadFile(file) {
+        const token = Math.random().toString(36).slice(2, 10);
+        const filename = "k3clash-yaml-" + token + ".yaml";
+        const data = new FormData();
+        data.append(filename, file, filename);
+        return new Promise((resolve, reject) => {
+            const request = new XMLHttpRequest();
+            request.open("POST", "/_upload");
+            request.timeout = 60000;
+            request.addEventListener("load", () =>
+                request.status === 200 ? resolve(token) : reject(new Error(messages.upload)));
+            request.addEventListener("error", () => reject(new Error(messages.upload)));
+            request.addEventListener("timeout", () => reject(new Error(messages.upload)));
+            request.send(data);
+        });
+    }
+
+    async function importYaml(file, name) {
+        busy("正在上传 YAML…");
+        element("yaml-import").disabled = true;
+        try {
+            const token = await uploadFile(file);
+            busy("正在解析并验证 YAML…");
+            await rpc("yaml-import", token, String(file.size), name || "");
+            element("yaml-form").hidden = true;
+            await refresh();
+            await loadLog();
+            feedback("YAML 已导入。");
+        } catch (error) {
+            feedback(error.message, true);
+            await refresh();
+        } finally {
+            element("yaml-import").disabled = false;
+        }
+    }
+
+    // ---------- YAML 编辑（读取 → textarea → 上传保存，预检失败自动回滚） ----------
+
+    let editingId = null;
+
+    async function openEditor(row) {
+        busy("读取 YAML…");
+        try {
+            const data = await rpc("yaml-get", row.id);
+            editingId = row.id;
+            element("editor-name").textContent = row.name || ("YAML " + row.id);
+            element("editor-text").value = data.content || "";
+            element("sub-form").hidden = true;
+            element("yaml-form").hidden = true;
+            element("yaml-editor").hidden = false;
+            feedback("");
+        } catch (error) {
+            feedback(error.message, true);
+        }
+    }
+
+    function closeEditor() {
+        editingId = null;
+        element("editor-text").value = "";
+        element("yaml-editor").hidden = true;
+    }
+
+    async function saveEditor() {
+        if (editingId === null) return;
+        const text = element("editor-text").value;
+        if (!text.trim()) {
+            feedback("内容为空，未保存。", true);
+            return;
+        }
+        busy("正在保存修改…");
+        element("editor-save").disabled = true;
+        try {
+            const blob = new Blob([text], { type: "text/yaml" });
+            const token = await uploadFile(blob);
+            busy("正在解析并验证 YAML…");
+            await rpc("yaml-edit", editingId, token, String(blob.size));
+            closeEditor();
+            await refresh();
+            await loadLog();
+            feedback("YAML 已保存生效。");
+        } catch (error) {
+            feedback(error.message, true);
+            await refresh();
+        } finally {
+            element("editor-save").disabled = false;
+        }
+    }
+
+    // ---------- 基础刷新 ----------
+
+    async function refresh(quiet = true) {
+        try {
+            status = await rpc("status");
+            render();
+            if (!quiet) feedback("");
+        } catch (error) {
+            feedback(error.message, true);
+        }
+    }
+
+    // ---------- 日志（增量拉取：offset 断点续传，只传新增行） ----------
+
+    let logTimer = null;
+    let logOffset = 0;
+    let logLines = [];   // 原始行缓冲（上限 400 行）
+    const LOG_MAX = 400;
+
+    async function loadLog(full = false) {
+        try {
+            if (full) logOffset = 0;
+            const data = await rpc("log", String(logOffset));
+            const text = data.log || "";
+            if (data.reset || full) logLines = [];   // 内核重启/清空日志：整体替换
+            logOffset = data.offset || 0;
+            for (const line of text.split("\n")) {
+                if (line.trim()) logLines.push(line);
+            }
+            if (logLines.length > LOG_MAX) logLines = logLines.slice(-LOG_MAX);
+            renderLogLines();
+        } catch (error) {
+            feedback(error.message, true);
+        }
+    }
+
+    // 日志渲染：按行着色（k3clash 标记 / 警告 / 错误），可选只看警告与错误
+    function renderLogLines() {
+        const node = element("activity-output");
+        const filterOn = element("log-filter").checked;
+        node.textContent = "";
+        if (!logLines.length) {
+            node.textContent = "暂无日志";
+            return;
+        }
+        const stick = node.scrollTop + node.clientHeight >= node.scrollHeight - 24;
+        let shown = 0;
+        const frag = document.createDocumentFragment();
+        for (const line of logLines) {
+            const lower = line.toLowerCase();
+            // 插件日志格式：`时间 [信息/警告/错误] 消息`；内核失败时附加的原生输出按 level 着色
+            const isErr = /\[错误\]|level=(error|fatal)|fata\[/.test(lower);
+            const isWarn = /\[警告\]|level=warn/.test(lower);
+            if (filterOn && !(isErr || isWarn)) continue;
+            const span = document.createElement("span");
+            span.className = "ln" + (isErr ? " ln-err" : isWarn ? " ln-warn" : "");
+            span.textContent = line;
+            frag.append(span);
+            shown++;
+        }
+        if (!shown) {
+            const empty = document.createElement("span");
+            empty.className = "ln ln-none";
+            empty.textContent = "（当前过滤条件下没有记录）";
+            frag.append(empty);
+        }
+        node.append(frag);
+        if (stick) node.scrollTop = node.scrollHeight;
+    }
+
+    // ---------- 视图切换（运行状态 / 运行日志，参照 OpenClash 的页签） ----------
+
+    function syncLogTimer() {
+        const want = document.body.dataset.view === "log"
+            && element("log-auto").checked && !document.hidden;
+        if (want && !logTimer) logTimer = setInterval(() => loadLog(), 3000);
+        if (!want && logTimer) {
+            clearInterval(logTimer);
+            logTimer = null;
+        }
+    }
+
+    function syncTimers() {
+        syncLogTimer();
+    }
+
+    function switchView(view) {
+        document.body.dataset.view = view;
+        for (const [id, name] of [["tab-run", "run"], ["tab-config", "config"], ["tab-log", "log"]]) {
+            element(id).setAttribute("aria-selected", view === name ? "true" : "false");
+        }
+        element("log-popout").hidden = view !== "log";
+        history.replaceState(null, "", "#" + view);
+        syncTimers();
+        if (view === "log") loadLog();
+    }
+
+    // ---------- 事件 ----------
+
+    function wire() {
+        element("enabled").addEventListener("change", async event => {
+            event.target.disabled = true;
+            busy(event.target.checked ? "启动内核…" : "停止内核…");
+            try {
+                await rpc("toggle", event.target.checked ? "1" : "0");
+                await refresh();
+                await loadLog();
+                feedback(event.target.checked ? "内核已启动。" : "内核已停止。");
+            } catch (error) {
+                feedback(error.message, true);
+                await refresh();
+            }
+        });
+
+        // 添加订阅
+        element("sub-add").addEventListener("click", async () => {
+            const name = element("sub-name").value.trim();
+            const url = element("sub-url").value.trim();
+            if (!/^https?:\/\//i.test(url)) {
+                feedback(messages.url, true);
+                return;
+            }
+            busy("添加订阅…");
+            element("sub-add").disabled = true;
+            try {
+                await rpc("sub-add", name, url);
+                element("sub-name").value = "";
+                element("sub-url").value = "";
+                element("sub-form").hidden = true;
+                await refresh();
+                await loadLog();
+                feedback("订阅已添加。");
+            } catch (error) {
+                feedback(error.message, true);
+                await refresh();
+            } finally {
+                element("sub-add").disabled = false;
+            }
+        });
+
+        // YAML 文件选择
+        element("yaml-pick").addEventListener("click", () => element("yaml-file").click());
+        element("yaml-file").addEventListener("change", () => {
+            const file = element("yaml-file").files[0];
+            element("yaml-file-name").textContent = file ? file.name : "未选择文件";
+        });
+
+        // 导入：优先文件，其次粘贴内容
+        element("yaml-import").addEventListener("click", async () => {
+            const file = element("yaml-file").files[0];
+            if (file) {
+                if (!/\.(ya?ml)$/i.test(file.name)) {
+                    feedback("请选择 .yaml / .yml 文件。", true);
+                    return;
+                }
+                const name = file.name.replace(/\.(ya?ml)$/i, "").slice(0, 48);
+                element("yaml-file").value = "";
+                element("yaml-file-name").textContent = "未选择文件";
+                await importYaml(file, name);
+                return;
+            }
+            const text = element("yaml-text").value;
+            if (!text.trim()) {
+                feedback("请先选择 YAML 文件，或在下方粘贴 YAML 内容。", true);
+                return;
+            }
+            element("yaml-text").value = "";
+            await importYaml(new Blob([text], { type: "text/yaml" }), "");
+        });
+
+        // 工作模式：分段按钮，点击即保存生效
+        element("proxy-mode").addEventListener("click", async event => {
+            const btn = event.target.closest(".seg-btn");
+            if (!btn || btn.disabled) return;
+            const mode = btn.dataset.mode;
+            for (const b of element("proxy-mode").querySelectorAll(".seg-btn")) b.disabled = true;
+            busy("保存工作模式…");
+            try {
+                await rpc("save-mode", mode);
+                await refresh();
+                await loadLog();
+                feedback("工作模式已保存并生效。");
+            } catch (error) {
+                feedback(error.message, true);
+                await refresh();
+            }
+        });
+
+        // 外部控制密钥（当前密钥直接显示在输入框）
+        const secretInput = element("secret");
+        secretInput.addEventListener("input", () => { secretInput.dataset.dirty = "1"; });
+        element("save-secret").addEventListener("click", async () => {
+            const value = secretInput.value.trim();
+            if (value && !/^[a-zA-Z0-9]{6,63}$/.test(value)) {
+                feedback(messages.secret, true);
+                return;
+            }
+            busy("保存密钥…");
+            element("save-secret").disabled = true;
+            try {
+                await rpc("save-secret", value);
+                delete secretInput.dataset.dirty;
+                await refresh();
+                await loadLog();
+                feedback("密钥已保存。");
+            } catch (error) {
+                feedback(error.message, true);
+            } finally {
+                element("save-secret").disabled = false;
+            }
+        });
+
+        // 表单折叠：添加订阅 / 导入 YAML 互斥展开
+        element("btn-add-sub").addEventListener("click", () => {
+            const form = element("sub-form");
+            form.hidden = !form.hidden;
+            element("yaml-form").hidden = true;
+            if (!form.hidden) element("sub-name").focus();
+        });
+        element("btn-add-yaml").addEventListener("click", () => {
+            const form = element("yaml-form");
+            form.hidden = !form.hidden;
+            element("sub-form").hidden = true;
+            element("yaml-editor").hidden = true;
+            if (!form.hidden) element("yaml-pick").focus();
+        });
+        element("sub-form-close").addEventListener("click", () => { element("sub-form").hidden = true; });
+        element("yaml-form-close").addEventListener("click", () => { element("yaml-form").hidden = true; });
+
+        // YAML 编辑器
+        element("editor-save").addEventListener("click", saveEditor);
+        element("editor-cancel").addEventListener("click", closeEditor);
+
+        element("refresh-log").addEventListener("click", () => loadLog(true));
+        element("clear-log").addEventListener("click", async () => {
+            try {
+                await rpc("log-clear");
+                logOffset = 0;
+                logLines = [];
+                renderLogLines();
+            } catch (error) {
+                feedback(error.message, true);
+            }
+        });
+        element("tab-run").addEventListener("click", () => switchView("run"));
+        element("tab-config").addEventListener("click", () => switchView("config"));
+        element("tab-log").addEventListener("click", () => switchView("log"));
+        // 状态行里的当前配置名：点击跳转到配置管理选项卡
+        element("status-config-name").addEventListener("click", () => switchView("config"));
+        element("status-config-name").addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                switchView("config");
+            }
+        });
+        element("log-auto").addEventListener("change", syncTimers);
+        element("log-filter").addEventListener("change", renderLogLines);
+        document.addEventListener("visibilitychange", syncTimers);
+    }
+
+    busy("读取服务状态…");
+    wire();
+    // 深链接：#log / #config 直接进对应视图（「新标签页打开」用 #log）
+    const initialView = window.location.hash === "#log" ? "log"
+        : window.location.hash === "#config" ? "config" : "run";
+    switchView(initialView);
+    refresh(false).then(() => loadLog());
+    // 状态区 30 秒轮询：页面隐藏时暂停，回来立即补一次
+    setInterval(() => {
+        if (document.hidden) return;
+        refresh();
+    }, 30000);
+}());

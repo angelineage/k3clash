@@ -1,0 +1,2 @@
+#!/bin/sh
+/koolshare/bin/ks-mount-start.sh start $1

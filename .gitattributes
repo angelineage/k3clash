@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.tar.gz binary
+*.png binary
+*.jpg binary
+*.webp binary
+*.woff2 binary
+*.ttf binary
+*.ico binary
+*.gz binary
+mihomo binary
+*.dat binary
+*.metadb binary
