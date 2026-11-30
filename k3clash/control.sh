@@ -235,12 +235,39 @@ write_managed() { # $1=effective_mode
     printf '  listen: 0.0.0.0:%s\n' "$dns_port"
     printf '  enhanced-mode: fake-ip\n'
     printf '  fake-ip-range: 198.18.0.1/16\n'
+    # 以下域名不分配 fake-ip，强制走真实解析。分三类，加之前都想清楚：
+    #   1) 时间同步：NTP 走 UDP 123，拿到 198.18.x.x 就连不上，时间一错
+    #      所有 TLS 跟着崩，属于必须真实 IP 的硬需求；
+    #   2) 系统联网探测：Windows / iOS 靠这几条判断有没有网，假 IP 会让
+    #      系统误报「无 Internet」，进而断掉自动更新与推送；
+    #   3) P2P 与主机联机：STUN 要拿真实公网映射，假 IP 直接打不通。
+    # 其余域名一律走 fake-ip —— 越多真实解析，DNS 延迟和泄漏面越大。
     printf '  fake-ip-filter:\n'
     printf '    - "*.lan"\n'
     printf '    - "*.local"\n'
     printf '    - "+.local"\n'
-    printf '    - time.*.com\n'
-    printf '    - ntp.*.com\n'
+    printf '    - "localhost.ptlogin2.qq.com"\n'
+    printf '    - "+.msftconnecttest.com"\n'
+    printf '    - "+.msftncsi.com"\n'
+    printf '    - "+.push.apple.com"\n'
+    printf '    - "+.stun.*.*"\n'
+    printf '    - "+.stun.*.*.*"\n'
+    printf '    - "+.srv.nintendo.net"\n'
+    printf '    - "+.stun.playstation.net"\n'
+    printf '    - "+.xboxlive.com"\n'
+    printf '    - "+.battlenet.com.cn"\n'
+    printf '    - "+.blizzard.com"\n'
+    printf '    - "time.*.com"\n'
+    printf '    - "time.*.gov"\n'
+    printf '    - "time.*.edu.cn"\n'
+    printf '    - "time.*.apple.com"\n'
+    printf '    - "time1.*.com"\n'
+    printf '    - "time2.*.com"\n'
+    printf '    - "ntp.*.com"\n'
+    printf '    - "ntp1.*.com"\n'
+    printf '    - "ntp2.*.com"\n'
+    printf '    - "+.pool.ntp.org"\n'
+    printf '    - "+.ntp.aliyun.com"\n'
     printf '    - "+.market.xiaomi.com"\n'
     printf '  default-nameserver:\n'
     printf '    - 223.5.5.5\n'
