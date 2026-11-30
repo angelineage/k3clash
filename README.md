@@ -52,8 +52,12 @@ dist/              打包好的离线安装包
 ```sh
 mkdir -p /tmp/k3inst
 tar xzf k3clash-offline-install-x.y.z.tar.gz -C /tmp/k3inst
-sh /tmp/k3inst/install.sh; echo "退出码: $?"
+sh /tmp/k3inst/k3clash/install.sh; echo "退出码: $?"
 ```
+
+> 包内是 `k3clash/` 顶层目录，这是软件中心的硬要求（它按
+> `/tmp/<插件名>/install.sh` 判断包名）。自己重新打包时**不要**压成扁平结构，
+> 否则软件中心会报「没有找到插件的web页面」。
 
 安装脚本会自行检查空间与包完整性，失败时会在输出和 `/tmp/upload/soft_log.txt`
 里写明具体原因（例如「/jffs 剩余 12MB，至少需要 30MB」），并以非 0 退出。

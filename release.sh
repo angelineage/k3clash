@@ -116,6 +116,13 @@ done
 node --check res/k3clash-ui.js || die "JS 语法错误"
 ok "语法校验通过"
 
+# 软件中心的反恶意脚本扫描：install.sh 里出现这两个词（哪怕只是注释）
+# 会被判成「会对软件中心文件进行修改」直接拒绝安装。
+if grep -qE 'ks_tar_install|detect_package' install.sh 2>/dev/null; then
+    die "install.sh 含软件中心禁用词（ks_tar_install / detect_package），离线安装会被拒绝"
+fi
+ok "无软件中心禁用词"
+
 python - <<'PY'
 import re, glob, sys
 asp = open("webs/Module_k3clash.asp", encoding="utf-8").read()
@@ -194,7 +201,9 @@ ok "sha256 $SHA"
 # 包结构问题。SSH 直跑 install.sh 绕过了这两处校验，测不出来。
 if [ "$DEVICE_TEST" = 1 ]; then
     log "4/6 真机验证（软件中心离线安装通道 $K3_HOST）"
-    [ -n "${K3_PASS:-}" ] || die "缺少环境变量 K3_PASS（路由器登录密码）"
+    if [ -z "${K3_PASS:-}" ] && [ ! -f "$HOME/.k3pass" ]; then
+        die "没有可用密码：设置 K3_PASS，或把密码写入 ~/.k3pass"
+    fi
     python tools/web_install.py "$TARBALL" || die "软件中心离线安装失败（检查包结构与 install.sh 输出）"
     ok "web 通道安装成功"
     if $IG_SSH "$K3_HOST" 'echo ok' >/dev/null 2>&1; then
@@ -209,7 +218,7 @@ if [ "$DEVICE_TEST" = 1 ]; then
         warn "SSH 不可用，跳过派生状态校验"
     fi
 else
-    log "4/6 真机验证（跳过；加 --device-test 开启，需 K3_PASS 环境变量）"
+    log "4/6 真机验证（跳过；加 --device-test 开启，密码取 K3_PASS 或 ~/.k3pass）"
 fi
 
 if [ "$DRY_RUN" = 1 ]; then

@@ -5,11 +5,11 @@
 set -e
 
 BASE=$(cd "$(dirname "$0")" && pwd)
-LOG=/tmp/upload/soft_log.txt
 
+# 软件中心（离线安装器）会把安装脚本的 stdout 重定向到 soft_log.txt，
+# 这里再往同一个文件追加会让每行日志重复两遍，所以只输出到 stdout。
 log() {
     echo "[k3clash] $*"
-    echo "[k3clash] $*" >> "$LOG" 2>/dev/null || true
 }
 
 # 任何退出（含中途失败）都必须释放更新锁：

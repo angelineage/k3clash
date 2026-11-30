@@ -26,14 +26,28 @@ import uuid
 
 HOST = os.environ.get("K3_HOST", "http://192.168.10.232").rstrip("/")
 USER = os.environ.get("K3_USER", "Nao")
-PWD = os.environ.get("K3_PASS", "")
+
+
+def _read_pass():
+    """密码来源：K3_PASS 环境变量，其次本机 ~/.k3pass（不进仓库、不进发布包）。"""
+    pwd = os.environ.get("K3_PASS", "")
+    if pwd:
+        return pwd
+    try:
+        with open(os.path.expanduser("~/.k3pass"), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+PWD = _read_pass()
 
 if len(sys.argv) < 2:
     print(__doc__)
     sys.exit(1)
 pkg = sys.argv[1]
 if not PWD:
-    print("缺少环境变量 K3_PASS（路由器登录密码）")
+    print("没有可用密码：设置 K3_PASS 环境变量，或写入 ~/.k3pass")
     sys.exit(1)
 NAME = os.path.basename(pkg)
 SIZE = os.path.getsize(pkg)
