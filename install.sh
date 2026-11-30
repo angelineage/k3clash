@@ -149,6 +149,10 @@ dbus set softcenter_module_k3clash_title="K3 Clash"
 dbus set softcenter_module_k3clash_description="Clash.Meta 内核 - 订阅 / 透明代理 / SOCKS / zashboard"
 dbus set softcenter_module_k3clash_install=4
 dbus set softcenter_module_k3clash_version=$(cat /koolshare/k3clash/version)
+# 软件中心列表页的开关位（裸键 k3clash_enable）与插件真实启停（data/settings 的
+# enabled）没有任何联动：一旦残留 =1，软件中心会以「插件已经开启」为由永久拒绝卸载。
+# 安装时清掉，卸载保护交给 uninstall 脚本自己停内核。
+dbus remove k3clash_enable 2>/dev/null || true
 # 开机自启巡检
 /usr/sbin/cru a K3CLASHWatch '* * * * * /koolshare/k3clash/hook.sh' 2>/dev/null || true
 

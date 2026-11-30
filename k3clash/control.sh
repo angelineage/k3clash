@@ -366,6 +366,20 @@ fail() {
     return 1
 }
 
+# 残留内核清理：pid 文件丢失（/tmp 被清、进程被手动 kill）时不再有句柄可停，
+# 会留下占着 7890/9090 的孤儿导致下次启动失败。按 argv[0] 精确匹配二进制路径。
+kill_orphans() {
+    local d pid
+    for d in /proc/[0-9]*; do
+        [ "$(tr '\000' '\n' < "$d/cmdline" 2>/dev/null | head -n 1)" = "$core" ] || continue
+        pid=${d#/proc/}
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        kill "$pid" 2>/dev/null
+        sleep 1
+        kill -9 "$pid" 2>/dev/null
+    done
+}
+
 stop_runtime() {
     fw_del
     if [ -r "$run/pid" ]; then
@@ -382,6 +396,7 @@ stop_runtime() {
             ;;
         esac
     fi
+    kill_orphans
     rm -f "$run/pid" "$run/effective-mode" "$run/error" "$cfg"
     log_plugin 信息 "内核已停止"
     return 0
@@ -896,6 +911,12 @@ case "$action" in
         # cru 每分钟巡检：自愈内核与防火墙；安装期让路。
         [ -f "$run/update.lock" ] && exit 0
         load_settings
+        # 软件中心的裸开关位 k3clash_enable 与本插件真实状态无关（真实开关是
+        # data/settings 的 enabled）。它一旦为 1，软件中心会以「插件已经开启」
+        # 为由拒绝卸载，且没有任何界面能把它改回来 —— 这里每分钟自愈。
+        if [ "$(dbus get k3clash_enable 2>/dev/null)" = 1 ]; then
+            dbus set k3clash_enable=0 2>/dev/null
+        fi
         [ "$enabled" = 1 ] || exit 0
         if running; then
             if [ "$(runtime_mode)" = gateway ] && ! fw_present; then
