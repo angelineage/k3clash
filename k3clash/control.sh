@@ -8,7 +8,10 @@ export PATH=/koolshare/bin:/koolshare/scripts:/sbin:/usr/sbin:/bin:/usr/bin
 
 root=/koolshare/k3clash
 data=$root/data
-run=/tmp/k3clash
+# 运行目录必须与离线包解压目录区分开：软件中心把包解到 /tmp/<插件名>，
+# 安装完会 rm -rf 掉；若运行目录同名，pid 与 config.yaml 会被连带删除，
+# 内核成了孤儿（端口还占着），插件却认为自己没启动。
+run=/tmp/k3clash-run
 core=$root/mihomo
 cfg=$run/config.yaml
 service_log=$run/service.log
@@ -353,7 +356,7 @@ log_plugin() {
     fi
 }
 
-# 运行目录在 tmpfs 上：重启或首次安装（尚未启动过内核）时 /tmp/k3clash 可能不存在。
+# 运行目录在 tmpfs 上：重启或首次安装（尚未启动过内核）时 $run 可能不存在。
 # 所有写路径都先确保它可用，否则重定向失败会被误报成「YAML 有误」。
 ensure_run() {
     mkdir -p "$run" 2>/dev/null && [ -w "$run" ]
@@ -674,7 +677,7 @@ api_yaml_import() { # $1=上传令牌 $2=大小 $3=名称
         return 1
     }
     load_settings
-    # 首次安装未启动时 /tmp/k3clash 与 data/yamls 都可能不存在：先建好并确认可写，
+    # 首次安装未启动时 $run 与 data/yamls 都可能不存在：先建好并确认可写，
     # 否则 gen_config 重定向失败会被笼统地报成「YAML 有误」（见 issue #1）。
     ensure_run && mkdir -p "$data/yamls" 2>/dev/null && [ -w "$data/yamls" ] || {
         rm -f "$upload"
@@ -740,7 +743,7 @@ api_yaml_edit() { # $1=id $2=上传令牌 $3=大小：编辑保存，预检失�
     case "$token" in ''|*[!0-9A-Za-z]*) printf '{"ok":false,"error":"invalid"}'; return 1 ;; esac
     case "$size" in ''|*[!0-9]*) printf '{"ok":false,"error":"invalid"}'; return 1 ;; esac
     upload=/tmp/upload/k3clash-yaml-$token.yaml
-    backup=/tmp/k3clash-edit-$id.yaml
+    backup=/tmp/k3clash-run-edit-$id.yaml
     [ -f "$data/yamls/$id.yaml" ] || { rm -f "$upload"; printf '{"ok":false,"error":"notfound"}'; return 1; }
     [ "$size" -gt 0 ] && [ "$size" -le "$yaml_limit" ] &&
         [ -f "$upload" ] && [ ! -L "$upload" ] &&

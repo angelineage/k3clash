@@ -18,12 +18,23 @@ K3 Clash 安装包变更记录
     并清理定时任务、面板资源、桥接脚本与全部 dbus 注册项。
   * 修复软件中心「离线安装」失败：离线包缺少与插件同名的顶层目录，软件中心按
     /tmp/<插件名>/install.sh 判断包名，扁平包会被判成「没有找到插件的web页面」
-    直接退出。现在包内统一加 k3clash/ 前缀，发布脚本会断言关键路径存在。
-    注意 SSH 手动安装路径随之为 k3clash/install.sh。
-  * 修复软件中心离线安装失败：离线包之前是扁平结构（install.sh 在包顶层），
-    软件中心按 /tmp/k3clash/install.sh 判断包名会失败，报「没有找到插件的web页面」。
-    现在包内统一为 k3clash/ 顶层目录，打包脚本会校验结构，不合规不出包。
+    直接退出。现在包内统一为 k3clash/ 顶层目录，打包脚本会断言关键路径存在，
+    不合规不出包。注意 SSH 手动安装路径随之为 k3clash/install.sh。
   * 安装日志不再重复输出两遍（软件中心已把安装脚本 stdout 收进 soft_log.txt）。
+  * 修复升级安装后状态错乱：离线包解压目录与插件运行目录同名（都是 /tmp/k3clash），
+    软件中心安装结束会 rm -rf 该目录，pid 与 config.yaml 被连带删除——内核仍占着
+    7890/9090 在跑，插件却显示未运行，再点启动就报端口占用。运行目录改为
+    /tmp/k3clash-run，与安装目录彻底分开。
+  * 体积优化：内核改用 UPX LZMA 极限压缩（12.48MB→10.17MB，压缩率 29.0%→22.6%），
+    暴力搜索（--ultra-brute）已确认无更优解；启动解压多约 1.4 秒
+    （-v 0.99s→2.37s），运行时 RSS 不变（解压后映像大小相同）。
+  * 体积优化：GeoSite.dat 由完整库（1568 个类别 / 4.15MB）换为常用集
+    （28 个类别 / 3.10MB），保留 cn、geolocation-!cn、geolocation-cn、广告、
+    apple/microsoft/google/github/openai/telegram/youtube/netflix 等主流服务。
+    配置引用未收录类别时内核只告警（attribute match no rule）并从规则中跳过，
+    不会导致启动失败。需要完整库可自行替换 data/GeoSite.dat。
+  * 安装后 jffs 占用减少约 3.4MB（内核 2.3MB + 规则库 1.05MB）。
+    面板 UI 不做裁剪（3D 地球与国旗 emoji 字体全部保留）。
 
 0.1.4 (2026-11-30)
   * 内核升级为自编译 mihomo v1.19.34 lean 版（GOARM=5 + with_low_memory，

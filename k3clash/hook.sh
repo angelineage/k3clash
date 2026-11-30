@@ -8,5 +8,5 @@ case "${0##*/}" in
         ;;
 esac
 # 自更新进行中时别插手：install.sh 正在替换插件文件并自行重启内核。
-[ -f /tmp/k3clash/update.lock ] && exit 0
+[ -f /tmp/k3clash-run/update.lock ] && exit 0
 /koolshare/k3clash/control.sh watch >/dev/null 2>&1

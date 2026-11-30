@@ -15,7 +15,7 @@ log() {
 # 任何退出（含中途失败）都必须释放更新锁：
 # 残留 update.lock 会让 cron 巡检永远以为在安装，再也不自愈内核。
 cleanup() {
-    rm -f /tmp/k3clash/update.lock 2>/dev/null || true
+    rm -f /tmp/k3clash-run/update.lock 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -52,9 +52,9 @@ if [ -n "$tmp_mb" ] && [ "$tmp_mb" -lt "$NEED_TMP_MB" ]; then
 fi
 
 # ---------- 停旧内核 ----------
-touch /tmp/k3clash/update.lock 2>/dev/null || true
+touch /tmp/k3clash-run/update.lock 2>/dev/null || true
 old_pid=
-if [ -r /tmp/k3clash/pid ]; then read -r old_pid < /tmp/k3clash/pid; fi
+if [ -r /tmp/k3clash-run/pid ]; then read -r old_pid < /tmp/k3clash-run/pid; fi
 /koolshare/k3clash/control.sh stop >/dev/null 2>&1 || true
 if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
     kill "$old_pid" 2>/dev/null || true

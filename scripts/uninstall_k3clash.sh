@@ -4,7 +4,7 @@
 export PATH=/koolshare/bin:/koolshare/scripts:/sbin:/usr/sbin:/bin:/usr/bin
 
 target=/koolshare/k3clash
-run=/tmp/k3clash
+run=/tmp/k3clash-run
 chain=K3CLASH
 
 say() { echo "[k3clash] $*"; }

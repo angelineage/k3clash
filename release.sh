@@ -212,7 +212,7 @@ if [ "$DEVICE_TEST" = 1 ]; then
             echo \"  卸载保护位 k3clash_enable: [\$(dbus get k3clash_enable)]\"
             ls -l /koolshare/k3clash/mihomo /koolshare/webs/Module_k3clash.asp \
                   /koolshare/init.d/V98k3clash.sh 2>/dev/null | sed 's/^/  /'
-            if [ -f /tmp/k3clash/update.lock ]; then echo '  ! update.lock 残留'; else echo '  ✓ 无残留锁'; fi
+            if [ -f /tmp/k3clash-run/update.lock ]; then echo '  ! update.lock 残留'; else echo '  ✓ 无残留锁'; fi
         " || warn "SSH 派生状态校验失败（不影响安装结论）"
     else
         warn "SSH 不可用，跳过派生状态校验"
