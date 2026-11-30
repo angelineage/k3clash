@@ -3,7 +3,7 @@
 
     const messages = {
         internal: "插件内部错误，详见内核日志。",
-        storage: "设置写入失败。",
+        storage: "运行目录或设置写入失败（检查 /tmp 与 JFFS 剩余空间）。",
         url: "订阅地址须以 http:// 或 https:// 开头。",
         invalid: "输入包含非法字符（引号 / 反引号 / 反斜杠 / 换行）。",
         secret: "密钥须为 6-63 位字母或数字，或留空沿用。",
@@ -99,7 +99,11 @@
         const statusNode = element("status");
         if (running) {
             statusNode.dataset.state = "running";
-            stateText.textContent = "内核运行中 · " + modeLabel(status.effective);
+            let text = "内核运行中 · " + modeLabel(status.effective);
+            // 网关模式额外显示防火墙规则是否真的挂上（端口在听但规则没挂一样上不了网）
+            if (status.effective === "gateway")
+                text += status.fw ? " · 网关规则已挂载" : " · 网关规则未挂载";
+            stateText.textContent = text;
         } else if (enabled) {
             statusNode.dataset.state = "failed";
             stateText.textContent = status.error === "config"

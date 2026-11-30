@@ -283,6 +283,7 @@ write_managed() { # $1=effective_mode
 
 gen_config() {
     local eff
+    ensure_run || { fail storage; return 1; }
     eff=$(effective_mode)
     resolve_active
     if [ "$active_type" = yaml ]; then
@@ -352,8 +353,15 @@ log_plugin() {
     fi
 }
 
+# 运行目录在 tmpfs 上：重启或首次安装（尚未启动过内核）时 /tmp/k3clash 可能不存在。
+# 所有写路径都先确保它可用，否则重定向失败会被误报成「YAML 有误」。
+ensure_run() {
+    mkdir -p "$run" 2>/dev/null && [ -w "$run" ]
+}
+
 fail() {
-    printf '%s\n' "${1:-internal}" > "$run/error"
+    ensure_run >/dev/null 2>&1
+    printf '%s\n' "${1:-internal}" > "$run/error" 2>/dev/null
     log_plugin 错误 "启动失败：$1（详细原因见下方内核输出）"
     return 1
 }
@@ -515,13 +523,14 @@ api_status() {
     done
     lan_ip=$(nvram get lan_ipaddr 2>/dev/null)
     last_log=$(tail -n 1 "$plugin_log" 2>/dev/null)
-    printf '{"ok":true,"enabled":%s,"running":%s,"error":"%s","mode":"%s","effective":"%s","router_mode":"%s","router_sw":"%s","plugin":"%s","core":"%s","secret":"%s","lan_ip":"%s","last_log":"%s","active":{"type":"%s","id":"%s","name":"%s"},"subs":[%s],"yamls":[%s],"sub":{"url":"%s","url_set":%s,"nodes":%s,"updated":"%s"},"ports":{"mixed":%s,"redir":%s,"controller":%s,"dns":%s}}' \
+    printf '{"ok":true,"enabled":%s,"running":%s,"error":"%s","mode":"%s","effective":"%s","router_mode":"%s","router_sw":"%s","plugin":"%s","core":"%s","secret":"%s","lan_ip":"%s","last_log":"%s","active":{"type":"%s","id":"%s","name":"%s"},"subs":[%s],"yamls":[%s],"sub":{"url":"%s","url_set":%s,"nodes":%s,"updated":"%s"},"fw":%s,"ports":{"mixed":%s,"redir":%s,"controller":%s,"dns":%s}}' \
         "$(jbool "$enabled")" "$(jbool "$run_state")" "$(jstr "${err:-}")" "$proxy_mode" "$eff" \
         "$(router_mode)" "$(nvram get sw_mode 2>/dev/null)" "$(jstr "$plugin_version")" \
         "$(jstr "$core_version")" "$(jstr "$secret")" "$(jstr "$lan_ip")" "$(jstr "$last_log")" \
         "$active_type" "$(jstr "$active_id")" "$(jstr "$active_name")" \
         "$subs_json" "$yamls_json" \
         "$(jstr "$active_url")" "$(jbool "${active_url:+1}")" "$sub_nodes" "$(jstr "$sub_updated")" \
+        "$(fw_present && printf true || printf false)" \
         "$mixed_port" "$redir_port" "$controller_port" "$dns_port"
 }
 
@@ -650,6 +659,13 @@ api_yaml_import() { # $1=上传令牌 $2=大小 $3=名称
         return 1
     }
     load_settings
+    # 首次安装未启动时 /tmp/k3clash 与 data/yamls 都可能不存在：先建好并确认可写，
+    # 否则 gen_config 重定向失败会被笼统地报成「YAML 有误」（见 issue #1）。
+    ensure_run && mkdir -p "$data/yamls" 2>/dev/null && [ -w "$data/yamls" ] || {
+        rm -f "$upload"
+        printf '{"ok":false,"error":"storage"}'
+        return 1
+    }
     id=$(next_id)
     mkdir -p "$data/yamls"
     mv -f "$upload" "$data/yamls/$id.yaml" 2>/dev/null || {
@@ -724,6 +740,8 @@ api_yaml_edit() { # $1=id $2=上传令牌 $3=大小：编辑保存，预检失�
         return 1
     }
     load_settings
+    # 同 yaml-import：运行目录不在时 gen_config 无法写 config.yaml
+    ensure_run || { rm -f "$upload"; printf '{"ok":false,"error":"storage"}'; return 1; }
     name=$(cat "$data/yamls/$id.name" 2>/dev/null)
     # 备份 → 替换 → 用内核试编译；失败整体回滚
     cp -f "$data/yamls/$id.yaml" "$backup" 2>/dev/null || {
