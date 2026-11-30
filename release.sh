@@ -167,10 +167,23 @@ grep -q "^$VER " CHANGELOG.txt || warn "CHANGELOG.txt 没有 $VER 条目（发�
 ok "查错完成"
 
 # ---------- 3. 打包 ----------
+# koolshare 离线安装包必须有一层与插件同名的顶层目录：
+# ks_tar_install.sh 解压后按 /tmp/<插件名>/install.sh 判断包名，
+# 扁平打包（install.sh 在顶层）会被 find 到 /tmp/install.sh，
+# 包名被推成 "tmp"，随后报「没有找到插件的web页面」直接退出。
 log "3/6 打包"
 mkdir -p dist
-tar czf "$TARBALL" $PACK_ITEMS
+# --transform 在压缩时统一加一层 k3clash/ 前缀，不需要 staging 目录
+# （Windows 上 rm -rf 临时目录会被安全策略拦下，导致脚本中断）。
+tar czf "$TARBALL" --transform 's,^,k3clash/,' $PACK_ITEMS
 ok "$TARBALL ($(du -h "$TARBALL" | cut -f1), $(tar -tzf "$TARBALL" | wc -l) 项)"
+# 先把清单读进变量：tar | grep -q 会因 grep 提前退出触发 SIGPIPE，
+# 在 set -o pipefail 下整个管道变成失败，误报"包内缺少"。
+TAR_LIST=$(tar -tzf "$TARBALL")
+printf '%s\n' "$TAR_LIST" | grep -qx 'k3clash/install.sh' ||
+    die "包内缺少 k3clash/install.sh，软件中心离线安装会失败"
+printf '%s\n' "$TAR_LIST" | grep -qx 'k3clash/webs/Module_k3clash.asp' ||
+    die "包内缺少 k3clash/webs/Module_k3clash.asp，软件中心会报「没有找到插件的web页面」"
 SHA=$(sha256sum "$TARBALL" | cut -d' ' -f1)
 ok "sha256 $SHA"
 
@@ -182,7 +195,7 @@ if [ "$DEVICE_TEST" = 1 ]; then
     $IG_SSH "$K3_HOST" '
         rm -rf /tmp/k3inst && mkdir /tmp/k3inst
         tar xzf /tmp/'"$PKG"' -C /tmp/k3inst
-        (cd /tmp/k3inst && sh install.sh >/dev/null 2>&1)
+        (cd /tmp/k3inst/k3clash && sh install.sh >/dev/null 2>&1)
         echo "  版本: $(dbus get softcenter_module_k3clash_version)"
         echo "  mihomo: $(ps w | grep -v grep | grep -c mihomo) 进程"
         echo "  端口: $(netstat -tln 2>/dev/null | grep -cE ":7890 |:9090 ")"
