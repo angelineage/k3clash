@@ -4,14 +4,15 @@
 #   ./release.sh                 # 用 k3clash/version 里的版本直接发布
 #   ./release.sh 0.1.5           # 升版本（同步 version + asp 缓存参数）后发布
 #   ./release.sh --dry-run       # 只做检查 + 打包，不 push / 不建 Release
-#   ./release.sh --device-test   # 打包后先在 K3 真机安装验证，再发布
+#   ./release.sh --device-test   # 打包后走软件中心 web 通道真机安装验证，再发布
+#                                # 需要环境变量 K3_PASS=路由器登录密码
 #
 # 前置条件（本机已一次性配置好）：
 #   - ~/.curlrc 含 ssl-no-revoke、git http.sslNoRevoke=true（schannel 吊销检查）
 #   - core.sshCommand 走 K3 SOCKS 隧道（push 用）
 #   - git credential helper 里有 github.com 的 PAT（建 Release 用）
 #
-# 可用环境变量覆盖：PROXY / K3_HOST / K3_KEY / OWNER / REPO / COMMIT_MSG
+# 可用环境变量覆盖：PROXY / K3_HOST / K3_USER / K3_PASS / K3_KEY / OWNER / REPO / COMMIT_MSG
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -187,23 +188,28 @@ printf '%s\n' "$TAR_LIST" | grep -qx 'k3clash/webs/Module_k3clash.asp' ||
 SHA=$(sha256sum "$TARBALL" | cut -d' ' -f1)
 ok "sha256 $SHA"
 
-# ---------- 4. 设备端验证（可选） ----------
+# ---------- 4. 真机验证（可选） ----------
+# 必须走软件中心「离线安装」的 web 通道：ks_tar_install.sh 解压后会校验
+# /tmp/<插件名>/install.sh 和 webs/Module_<插件名>.asp，只有这条路径能暴露
+# 包结构问题。SSH 直跑 install.sh 绕过了这两处校验，测不出来。
 if [ "$DEVICE_TEST" = 1 ]; then
-    log "4/6 设备端验证（$K3_HOST）"
-    $IG_SSH "$K3_HOST" 'echo K3-SSH-OK' >/dev/null 2>&1 || die "K3 SSH 不通"
-    scp -O -i "$K3_KEY" "$TARBALL" "$K3_HOST:/tmp/" >/dev/null 2>&1 || die "scp 失败"
-    $IG_SSH "$K3_HOST" '
-        rm -rf /tmp/k3inst && mkdir /tmp/k3inst
-        tar xzf /tmp/'"$PKG"' -C /tmp/k3inst
-        (cd /tmp/k3inst/k3clash && sh install.sh >/dev/null 2>&1)
-        echo "  版本: $(dbus get softcenter_module_k3clash_version)"
-        echo "  mihomo: $(ps w | grep -v grep | grep -c mihomo) 进程"
-        echo "  端口: $(netstat -tln 2>/dev/null | grep -cE ":7890 |:9090 ")"
-        rm -rf /tmp/k3inst /tmp/'"$PKG"'
-    ' || die "设备端验证失败"
-    ok "设备端验证通过"
+    log "4/6 真机验证（软件中心离线安装通道 $K3_HOST）"
+    [ -n "${K3_PASS:-}" ] || die "缺少环境变量 K3_PASS（路由器登录密码）"
+    python tools/web_install.py "$TARBALL" || die "软件中心离线安装失败（检查包结构与 install.sh 输出）"
+    ok "web 通道安装成功"
+    if $IG_SSH "$K3_HOST" 'echo ok' >/dev/null 2>&1; then
+        $IG_SSH "$K3_HOST" "
+            echo \"  版本: \$(dbus get softcenter_module_k3clash_version)\"
+            echo \"  卸载保护位 k3clash_enable: [\$(dbus get k3clash_enable)]\"
+            ls -l /koolshare/k3clash/mihomo /koolshare/webs/Module_k3clash.asp \
+                  /koolshare/init.d/V98k3clash.sh 2>/dev/null | sed 's/^/  /'
+            if [ -f /tmp/k3clash/update.lock ]; then echo '  ! update.lock 残留'; else echo '  ✓ 无残留锁'; fi
+        " || warn "SSH 派生状态校验失败（不影响安装结论）"
+    else
+        warn "SSH 不可用，跳过派生状态校验"
+    fi
 else
-    log "4/6 设备端验证（跳过，加 --device-test 开启）"
+    log "4/6 真机验证（跳过；加 --device-test 开启，需 K3_PASS 环境变量）"
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
