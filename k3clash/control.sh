@@ -41,11 +41,15 @@ load_settings() {
     sub_name=
     sub_url=
     secret=
+    # 内核日志级别：info 对每个连接输出一行，高并发时是纯 CPU/IO 浪费。
+    # 默认 warning；排障需要在 data/settings 里写 log_level=info。
+    log_level=warning
     active_type=
     active_id=
     [ -r "$data/settings" ] && . "$data/settings"
     case "$proxy_mode" in auto|socks|gateway) ;; *) proxy_mode=auto ;; esac
     [ "$enabled" = 1 ] || enabled=0
+    case "$log_level" in info|warning|error|silent) ;; *) log_level=warning ;; esac
     case "$active_type" in sub|yaml) ;; *) active_type=; active_id= ;; esac
     # 老版本迁移：单个订阅字段收进订阅列表并设为当前配置
     if [ ! -s "$data/subs" ] && [ -n "$sub_url" ]; then
@@ -216,7 +220,7 @@ write_managed() { # $1=effective_mode
     printf 'allow-lan: true\n'
     printf 'bind-address: "*"\n'
     printf 'mode: rule\n'
-    printf 'log-level: info\n'
+    printf 'log-level: %s\n' "${log_level:-warning}"
     printf 'ipv6: false\n'
     printf 'external-controller: 0.0.0.0:%s\n' "$controller_port"
     printf 'secret: "%s"\n' "$secret"
@@ -241,9 +245,19 @@ write_managed() { # $1=effective_mode
     printf '  default-nameserver:\n'
     printf '    - 223.5.5.5\n'
     printf '    - 119.29.29.29\n'
+    # 两个端点都在 223.0.0.0/8，实测 TLS 直连可通（~50ms）。此前用的
+    # 120.53.53.53 在上层（光猫 / 上层代理）被接管，返回 502，等于一半查询
+    # 打空，重启后前十秒还会因 TLS 未就绪拖出解析失败。
     printf '  nameserver:\n'
     printf '    - https://223.5.5.5/dns-query\n'
-    printf '    - https://120.53.53.53/dns-query\n'
+    printf '    - https://223.6.6.6/dns-query\n'
+    # 节点域名解析单独走一条：必须在「本机直连」阶段完成，不能经代理，
+    # 否则就是先有代理还是先有节点地址的循环。这条必须用 DoH 而不是明文
+    # UDP 53 —— 上层网关自己跑着 fake-ip 分流，UDP 查询会被它劫持并回一个
+    # 198.18.x.x 假地址，节点域名解析出来是假 IP，代理直接连不上。
+    printf '  proxy-server-nameserver:\n'
+    printf '    - https://223.5.5.5/dns-query\n'
+    printf '    - https://223.6.6.6/dns-query\n'
     # YAML 导入模式：节点 / 分组 / 规则全部来自用户配置，插件不再追加。
     if [ "$active_type" != yaml ]; then
         if [ -n "$active_url" ]; then
@@ -921,6 +935,13 @@ case "$action" in
             dbus set k3clash_enable=0 2>/dev/null
         fi
         [ "$enabled" = 1 ] || exit 0
+        # 内核日志是 nohup 直写 tmpfs 的，info 级每个连接一行、没有上界，
+        # 长期跑会把 tmpfs（等于内存）吃掉。超过 1MB 只留尾部 500 行。
+        if [ -f "$service_log" ] &&
+            [ "$(wc -c < "$service_log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+            tail -n 500 "$service_log" > "$service_log.tmp" 2>/dev/null &&
+                mv -f "$service_log.tmp" "$service_log" 2>/dev/null
+        fi
         if running; then
             if [ "$(runtime_mode)" = gateway ] && ! fw_present; then
                 fw_add || :
