@@ -91,6 +91,15 @@ s2 = re.sub(r'(k3clash-ui\.js\?v=)[^"\']+', lambda m: m.group(1) + v, s)
 if s2 == s:
     print("  ! asp 未找到缓存参数，请手动检查"); sys.exit(0)
 open(p, "w", encoding="utf-8", newline="\n").write(s2)
+
+# README 顶部「当前版本 **x.y.z**」一并同步
+try:
+    r = open("README.md", encoding="utf-8").read()
+    r2 = re.sub(r'当前版本 \*\*[0-9.]+\*\*', '当前版本 **%s**' % v, r)
+    if r2 != r:
+        open("README.md", "w", encoding="utf-8", newline="\n").write(r2)
+except OSError:
+    pass
 PY
     ok "version 与 asp 缓存参数已升到 $VER"
 else
