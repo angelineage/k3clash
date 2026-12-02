@@ -27,8 +27,10 @@ shift 2>/dev/null
 
 fw_chain=K3CLASH
 plugin_version=$(cat "$root/version" 2>/dev/null)
-# 版本串简化：mihomo -v 原串 "... linux arm with go1.22.3 unknown time" → "Mihomo Meta vX.Y.Z linux Armv5"
-core_version=$("$core" -v 2>/dev/null | head -n 1 | sed 's/linux arm.*/linux Armv5/')
+# 内核版本串由安装/升级时写入 data/core-version 缓存，运行时只读文件。
+# 绝不在运行时执行 mihomo -v：那会短暂拉起 argv[0] 为内核路径的进程，
+# 被 k3xray 的互斥检测当成运行中的 Clash 内核，导致对方每分钟误杀自己。
+core_version=$(cat "$data/core-version" 2>/dev/null)
 
 # ---------- settings ----------
 # 多订阅：$data/subs 每行 id<TAB>名称<TAB>URL；
@@ -170,10 +172,16 @@ xray_running() {
     # 精确匹配：进程 argv[0] 必须恰为 xray 二进制路径。
     # 不用 ps|grep：k3xray 的 hook.sh/live-metrics.sh 守护及任何包含该路径
     # 字样的诊断命令行都会被撞上造成互斥误报。
-    local d
+    local d argv1 argv2
     for d in /proc/[0-9]*; do
-        [ "$(tr '\000' '\n' < "$d/cmdline" 2>/dev/null | head -n 1)" = \
-            "/koolshare/k3xray/xray" ] && return 0
+        argv1=$(tr '\000' '\n' < "$d/cmdline" 2>/dev/null | head -n 1)
+        [ "$argv1" = "/koolshare/k3xray/xray" ] || continue
+        # 对称防御：xray -v 之类的版本查询不是代理内核。
+        argv2=$(tr '\000' '\n' < "$d/cmdline" 2>/dev/null | sed -n '2p')
+        case "$argv2" in
+            -v|--version|version) continue ;;
+        esac
+        return 0
     done
     return 1
 }
@@ -881,11 +889,21 @@ api_yaml_use() {
     printf '{"ok":true}'
 }
 
+# 巡检 cron 由总开关驱动：开则注册，关则注销且不留任何巡检进程。
+sync_watch_cron() {
+    if [ "${1:-$enabled}" = 1 ]; then
+        /usr/sbin/cru a K3CLASHWatch '* * * * * /koolshare/k3clash/hook.sh' >/dev/null 2>&1
+    else
+        /usr/sbin/cru d K3CLASHWatch >/dev/null 2>&1
+    fi
+}
+
 api_toggle() {
     local want=$1
     load_settings
     case "$want" in 1) enabled=1 ;; *) enabled=0 ;; esac
     write_settings || { printf '{"ok":false,"error":"storage"}'; return 1; }
+    sync_watch_cron "$enabled"
     if [ "$enabled" = 1 ]; then
         log_plugin 信息 "启用代理"
         start_runtime || { printf '{"ok":false,"error":"start"}'; return 1; }

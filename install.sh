@@ -153,8 +153,8 @@ dbus set softcenter_module_k3clash_version=$(cat /koolshare/k3clash/version)
 # enabled）没有任何联动：一旦残留 =1，软件中心会以「插件已经开启」为由永久拒绝卸载。
 # 安装时清掉，卸载保护交给 uninstall 脚本自己停内核。
 dbus remove k3clash_enable 2>/dev/null || true
-# 开机自启巡检
-/usr/sbin/cru a K3CLASHWatch '* * * * * /koolshare/k3clash/hook.sh' 2>/dev/null || true
+# 巡检 cron 由总开关驱动：hook.sh 会在开关开启时自行注册，关闭时注销；
+# install.sh 不再无条件注册，避免总开关关闭后仍有定时空转。
 
 # 已启用则按现有设置重启；首次安装默认停用，待用户填写订阅后启用
 if [ -f /koolshare/k3clash/data/settings ]; then
