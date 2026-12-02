@@ -126,6 +126,10 @@
         badge.textContent = badgeText;
 
         element("plugin-version").textContent = "插件 " + (status.plugin || "…");
+        if (updateInfo && compareVersion(updateInfo.version, status.plugin || "") > 0) {
+            element("plugin-version").classList.add("update-available");
+            element("plugin-version").title = "发现新版本 v" + updateInfo.version + "，点击立即更新";
+        }
         element("core-version").textContent = "内核 " + (status.core || "…");
 
         const host = status.lan_ip || window.location.hostname;
@@ -183,6 +187,109 @@
             panelLink.removeAttribute("href");
         }
     }
+
+    // ---------- 插件自更新 ----------
+    // 版本号按钮兼任更新入口：进入页面时浏览器直接问 GitHub 的 releases
+    // API（不走路由器，CORS 对 api.github.com 开放），仓库版本比当前新就
+    // 高亮闪动；点击后浏览器下载 release 资产、经 /_upload 传给路由器，
+    // 由后端 update-apply 校验解包并在后台跑包内 install.sh。
+    const githubRepo = "angelineage/k3clash";
+    let updateInfo;
+    let updateChecking;
+
+    function compareVersion(a, b) {
+        const pa = String(a || "").replace(/^v/, "").split(".");
+        const pb = String(b || "").replace(/^v/, "").split(".");
+        for (let i = 0; i < 3; i++) {
+            const na = parseInt(pa[i], 10) || 0;
+            const nb = parseInt(pb[i], 10) || 0;
+            if (na !== nb) return na - nb;
+        }
+        return 0;
+    }
+
+    async function checkUpdate() {
+        if (updateChecking || updateInfo) return;
+        updateChecking = true;
+        const button = element("plugin-version");
+        try {
+            const response = await fetch("https://api.github.com/repos/" + githubRepo + "/releases/latest",
+                {cache: "no-store"});
+            if (!response.ok) throw new Error("release api " + response.status);
+            const release = await response.json();
+            const tag = String(release.tag_name || "").replace(/^v/, "");
+            const asset = (release.assets || []).find(item => /\.tar\.gz$/.test(item.name));
+            if (!tag || !asset || !compareVersion(tag, status.plugin || "")) return;
+            updateInfo = {version: tag, url: asset.browser_download_url, size: asset.size};
+            render();
+        } catch {
+            button.title = "检查更新失败，稍后再点这里重试";
+        } finally {
+            updateChecking = false;
+        }
+    }
+
+    function uploadUpdate(blob) {
+        const id = String(Math.floor(Math.random() * 900000) + 100000);
+        const filename = "k3clash-update-" + id + ".tar.gz";
+        const data = new FormData();
+        data.append(filename, blob, filename);
+        return new Promise((resolve, reject) => {
+            const request = new XMLHttpRequest();
+            request.open("POST", "/_upload");
+            request.timeout = 300000;
+            request.upload.addEventListener("progress", event => {
+                if (event.lengthComputable)
+                    busy("已上传 " + Math.floor(event.loaded * 100 / event.total) + "%");
+            });
+            request.addEventListener("load", () => request.status === 200 ? resolve(id)
+                : reject(new Error("更新包上传失败（" + request.status + "）")));
+            request.addEventListener("error", () => reject(new Error("更新包上传失败")));
+            request.addEventListener("timeout", () => reject(new Error("更新包上传超时")));
+            request.send(data);
+        });
+    }
+
+    async function runSelfUpdate() {
+        const info = updateInfo;
+        try {
+            busy("正在下载 v" + info.version + " 的离线包…");
+            const response = await fetch(info.url, {cache: "no-store"});
+            if (!response.ok) throw new Error("下载失败（" + response.status + "）");
+            const blob = await response.blob();
+            if (info.size && blob.size !== info.size) throw new Error("下载不完整，请重试。");
+            const id = await uploadUpdate(blob);
+            busy("路由器校验并解包…");
+            await rpc("update-apply", id, String(blob.size));
+            const deadline = Date.now() + 240000;
+            for (;;) {
+                await new Promise(resolve => setTimeout(resolve, 2500));
+                let state;
+                try { state = await rpc("update-status"); } catch { continue; }
+                if (state.version && compareVersion(state.version, info.version) === 0) {
+                    feedback("已更新到 v" + info.version + "，页面即将刷新。");
+                    await new Promise(resolve => setTimeout(resolve, 1500));
+                    location.reload();
+                    return;
+                }
+                if (state.running === false) {
+                    throw new Error("安装失败：" + (state.log || "安装器异常退出"));
+                }
+                if (Date.now() > deadline) throw new Error("更新超时，请检查运行日志或改用离线安装。");
+                busy("安装中… " + (state.log || ""));
+            }
+        } catch (error) {
+            updateInfo = undefined;
+            element("plugin-version").classList.remove("update-available");
+            feedback("更新失败：" + error.message, true);
+            await refresh();
+        }
+    }
+
+    element("plugin-version").addEventListener("click", () => {
+        if (!updateInfo) { void checkUpdate(); return; }
+        void runSelfUpdate();
+    });
 
     // ---------- 滚动日志条（标题栏下方，显示最新一条插件日志） ----------
 
@@ -690,7 +797,7 @@
     const initialView = window.location.hash === "#log" ? "log"
         : window.location.hash === "#config" ? "config" : "run";
     switchView(initialView);
-    refresh(false).then(() => loadLog());
+    refresh(false).then(() => { loadLog(); void checkUpdate(); });
     // 状态区 30 秒轮询：页面隐藏时暂停，回来立即补一次
     setInterval(() => {
         if (document.hidden) return;

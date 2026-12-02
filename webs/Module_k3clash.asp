@@ -67,6 +67,26 @@ body.k3-page { background-color: #21333e; }
     color: #d1e2e9;
     font: 12px/1.45 Consolas, monospace;
 }
+.k3-panel .k3-versions button {
+    margin: 0;
+    padding: 4px 9px;
+    border-radius: 5px;
+    border: 1px solid #627984;
+    background: #30434c;
+    color: #d1e2e9;
+    font: 12px/1.45 Consolas, monospace;
+    cursor: pointer;
+}
+.k3-panel .k3-versions button:hover { border-color: var(--accent); }
+.k3-panel .k3-versions #plugin-version.update-available {
+    border-color: #e6a23c;
+    color: #ffd28a;
+    animation: k3clash-update-pulse 1.6s ease-in-out infinite;
+}
+@keyframes k3clash-update-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 #e6a23c60; }
+    50% { box-shadow: 0 0 0 4px #e6a23c30; }
+}
 .k3-panel section {
     margin: 0 0 11px;
     padding: 12px 14px;
@@ -238,7 +258,7 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
     <script src="/popup.js"></script>
     <script src="/js/jquery.js"></script>
     <script src="/form.js"></script>
-    <script defer src="/res/k3clash-ui.js?v=0.1.5"></script>
+    <script defer src="/res/k3clash-ui.js?v=0.1.6"></script>
 </head>
 <body class="k3-page">
 <div id="TopBanner"></div>
@@ -260,7 +280,7 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
             <label class="toggle"><input type="checkbox" id="enabled" role="switch" disabled><span>启用代理</span></label>
         </div>
         <div class="k3-versions">
-            <p id="plugin-version">插件 …</p>
+            <button type="button" id="plugin-version" title="检查新版本">插件 …</button>
             <p id="core-version">内核 …</p>
         </div>
     </header>

@@ -963,6 +963,74 @@ api_log_clear() {
     printf '{"ok":true}'
 }
 
+# ---------- 插件自更新 ----------
+# 浏览器从 GitHub release 下载离线包并经 /_upload 传到这里；本函数只做
+# 校验、解包和拉起安装器（detached），真正安装由包内 install.sh 在后台完成
+# ——它会把 control.sh 自己也替换掉，绝不能在本进程同步执行（脚本被覆盖时
+# ash 可能读到半新半旧的指令）。进度看 update-install.log，完成与否以
+# dbus softcenter_module_k3clash_version 为准。
+update_limit=67108864
+
+update_apply() {
+    local id=$1 size=$2 upload stage inode pkg entry
+    case "$id" in ''|*[!0-9]*) fail_update; return 1 ;; esac
+    case "$size" in ''|*[!0-9]*) fail_update; return 1 ;; esac
+    upload=/tmp/upload/k3clash-update-$id.tar.gz
+    stage=/tmp/k3clash-update-$id
+    [ "$size" -gt 0 ] && [ "$size" -le "$update_limit" ] || { fail_update; return 1; }
+    [ -f "$upload" ] && [ ! -L "$upload" ] &&
+        [ "$size" = "$(wc -c < "$upload" | tr -d ' ')" ] || { fail_update; return 1; }
+    tar -tzf "$upload" >/dev/null 2>&1 || { fail_update; return 1; }
+    rm -rf "$stage"
+    mkdir -p "$stage" || { printf '{"ok":false,"error":"storage"}'; return 1; }
+    tar -xzf "$upload" -C "$stage" 2>/dev/null || { fail_update; return 1; }
+    # 官方离线包按 Koolshare 惯例多包一层：顶层 k3clash/ 是包根（install.sh
+    # 在里面），里面又有一个同名 k3clash/ 放插件代码。目标布局是 install.sh
+    # 与插件目录都在 stage 根。注意两层同名，只能逐项搬。
+    if [ ! -f "$stage/install.sh" ] && [ -f "$stage/k3clash/install.sh" ]; then
+        pkg=$stage/k3clash
+        for entry in "$pkg"/.[!.]* "$pkg"/*; do
+            case ${entry##*/} in k3clash) continue ;; esac
+            mv "$entry" "$stage/" 2>/dev/null
+        done
+        for entry in "$pkg"/k3clash/.[!.]* "$pkg"/k3clash/*; do
+            mv "$entry" "$stage/k3clash/" 2>/dev/null
+        done
+        rmdir "$pkg/k3clash" "$pkg" 2>/dev/null || true
+    fi
+    [ -f "$stage/install.sh" ] || { rm -rf "$stage"; fail_update; return 1; }
+    [ -f "$stage/k3clash/control.sh" ] || [ -f "$stage/control.sh" ] || {
+        rm -rf "$stage"; fail_update; return 1;
+    }
+    chmod 755 "$stage/install.sh" 2>/dev/null || true
+    rm -f "$run/update-install.log"
+    # update.lock 挡住 hook.sh 的 watch：安装期间别把代理拉起来。
+    : > "$run/update.lock"
+    (
+        sh "$stage/install.sh" > "$run/update-install.log" 2>&1 < /dev/null
+        rc=$?
+        rm -rf "$stage" "$run/update.lock"
+        echo "installer exit=$rc" >> "$run/update-install.log"
+    # 关掉继承来的 fd，避免安装器带着锁去跑 install.sh 里的 control.sh stop。
+    ) 7>&- 8>&- 9>&- &
+    echo $! > "$run/update.pid"
+    printf '{"ok":true,"started":true}'
+}
+
+fail_update() {
+    printf '{"ok":false,"error":"update"}'
+}
+
+update_status() {
+    local running=0 pid version logtail
+    pid=$(cat "$run/update.pid" 2>/dev/null)
+    case "$pid" in ''|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null && running=1 ;; esac
+    version=$(dbus get softcenter_module_k3clash_version 2>/dev/null)
+    logtail=$(tail -c 600 "$run/update-install.log" 2>/dev/null | tr -d '\r' | tr '\n' ' ' | tail -c 200)
+    printf '{"ok":true,"version":"%s","running":%s,"log":"%s"}' \
+        "$(jstr "$version")" "$running" "$(jstr "$logtail")"
+}
+
 # ---------- 主入口 ----------
 
 case "$action" in
@@ -1006,6 +1074,9 @@ case "$action" in
         ( sleep 30; "$0" watch >/dev/null 2>&1 ) &
         ;;
     status) api_status ;;
+    update-apply)
+        if update_apply "$1" "$2"; then exit 0; fi ;;
+    update-status) update_status ;;
     toggle) api_toggle "$1" ;;
     sub-update) api_sub_update ;;
     log) api_log "$1" ;;

@@ -4,7 +4,7 @@ export PATH=/koolshare/bin:/sbin:/usr/sbin:/bin:/usr/bin
 action=$2
 handler=/koolshare/k3clash/control.sh
 case "$action" in
-    status|toggle|sub-update|log|log-clear|restart) ;;
+    status|toggle|sub-update|log|log-clear|restart|update-apply|update-status) ;;
     save-mode|save-secret|sub-add|sub-del|sub-use|yaml-import|yaml-get|yaml-edit|yaml-del|yaml-use) ;;
     *) exit 1 ;;
 esac
