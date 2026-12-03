@@ -243,9 +243,15 @@ git push -q origin "$TAG" && ok "push $TAG"
 
 # ---------- 6. GitHub Release ----------
 log "6/6 GitHub Release"
-TOKEN="$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill 2>/dev/null \
-         | awk -F= '/^password=/{print substr($0,10)}')"
-[ -n "$TOKEN" ] || die "拿不到 GitHub token（检查 git credential helper）"
+# token 来源优先级：GITHUB_TOKEN 环境变量 → git credential helper。
+# GCM 在部分控制台（如 PowerShell 拉起的 bash）弹账号选择/确认时可能崩溃
+# （「字符串绑定无效」），此时用环境变量绕过。
+TOKEN="${GITHUB_TOKEN:-}"
+if [ -z "$TOKEN" ]; then
+    TOKEN="$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill 2>/dev/null \
+             | awk -F= '/^password=/{print substr($0,10)}')"
+fi
+[ -n "$TOKEN" ] || die "拿不到 GitHub token（设置 GITHUB_TOKEN 环境变量，或检查 git credential helper）"
 trap 'unset TOKEN' EXIT
 api() { curl -sS --ssl-no-revoke -m 40 -x "$PROXY" -H "Authorization: token $TOKEN" "$@"; }
 json_id() { python -c 'import sys,json; d=json.loads(sys.stdin.buffer.read().decode("utf-8","replace")); print(d.get("id",""))'; }
