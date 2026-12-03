@@ -250,10 +250,14 @@ trap 'unset TOKEN' EXIT
 api() { curl -sS --ssl-no-revoke -m 40 -x "$PROXY" -H "Authorization: token $TOKEN" "$@"; }
 json_id() { python -c 'import sys,json; d=json.loads(sys.stdin.buffer.read().decode("utf-8","replace")); print(d.get("id",""))'; }
 
-# 发行说明：从 CHANGELOG 取本版本段落
-BODY_JSON=$(python - "$VER" <<'PY'
+# 发行说明：从 CHANGELOG 取本版本段落。
+# 注意：JSON 必须经文件传给 curl——Windows Python 往管道写会把 \n 转成 \r\n，
+# 命令替换剥掉 \n 后残留尾部 \r，GitHub 的 JSON 解析器会报
+# 400 "Problems parsing JSON"（本地 json.loads 宽容、看不出来）。
+BODY_FILE="dist/.release-body.json"
+python - "$VER" "$BODY_FILE" <<'PY'
 import sys, json, re
-ver = sys.argv[1]
+ver, path = sys.argv[1], sys.argv[2]
 text = open("CHANGELOG.txt", encoding="utf-8").read().splitlines()
 start = next((i for i,l in enumerate(text) if l.startswith(ver + " ")), None)
 if start is None:
@@ -267,15 +271,23 @@ body = ("## K3 Clash %s\n\nKoolshare 梅林（RT-AC3100 / K3，armv7l）Clash.Me
         "安装保留已有订阅与配置；首次安装默认停用。\n\n"
         "### 说明\n- 透明代理仅路由器模式有效，AP 模式请用 SOCKS\n"
         "- 外部面板：`http://<K3 IP>:9090/ui/`\n") % (ver, notes, ver)
-print(json.dumps({"tag_name": "v"+ver, "name": "v"+ver, "body": body,
-                  "draft": False, "prerelease": False}, ensure_ascii=False))
+payload = {"tag_name": "v"+ver, "name": "v"+ver, "body": body,
+           "draft": False, "prerelease": False}
+with open(path, "w", encoding="utf-8", newline="\n") as f:
+    json.dump(payload, f, ensure_ascii=False)
 PY
-)
+# 发送前严格校验（尾部杂质也算失败）
+python - "$BODY_FILE" <<'PY'
+import json, sys
+raw = open(sys.argv[1], "rb").read().decode("utf-8").strip()
+json.loads(raw)
+PY
+ok "发行说明 JSON 已生成并校验：$BODY_FILE"
 
 REL=$(api "https://api.github.com/repos/$OWNER/$REPO/releases/tags/$TAG")
 RID=$(printf '%s' "$REL" | json_id 2>/dev/null || true)
 if [ -z "$RID" ]; then
-    REL=$(api -H 'Content-Type: application/json' -d "$BODY_JSON" \
+    REL=$(api -H 'Content-Type: application/json' --data-binary @"$BODY_FILE" \
           "https://api.github.com/repos/$OWNER/$REPO/releases")
     RID=$(printf '%s' "$REL" | json_id 2>/dev/null || true)
     [ -n "$RID" ] || die "创建 Release 失败: $(printf '%s' "$REL" | head -c 200)"
