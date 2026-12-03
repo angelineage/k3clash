@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-HOST = os.environ.get("K3_HOST", "http://192.168.10.232").rstrip("/")
+HOST = os.environ.get("K3_HOST", "http://192.168.50.1").rstrip("/")
 USER = os.environ.get("K3_USER", "Nao")
 
 

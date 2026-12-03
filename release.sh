@@ -19,8 +19,9 @@ cd "$(dirname "$0")"
 export PYTHONIOENCODING=utf-8   # Windows Python 输出中文 JSON 必须是 UTF-8
 
 # ---------- 配置 ----------
-PROXY="${PROXY:-socks5h://192.168.10.232:7890}"
-K3_HOST="${K3_HOST:-Nao@192.168.10.232}"
+# PROXY 显式置空（PROXY=""）表示本机直连 GitHub；未设置时走默认代理
+PROXY="${PROXY-socks5h://192.168.50.1:7890}"
+K3_HOST="${K3_HOST:-Nao@192.168.50.1}"
 K3_KEY="${K3_KEY:-$HOME/.ssh/id_ed25519_k3xray}"
 OWNER="${OWNER:-angelineage}"
 REPO="${REPO:-k3clash}"
