@@ -145,6 +145,9 @@ body.k3-page { background-color: #21333e; }
 .k3-tabs #log-popout { margin-left: auto; font-size: 12px; white-space: nowrap; }
 .k3-panel .toggle.mini { margin: 0; }
 .k3-panel .toggle.mini span { font-size: 12px; color: var(--muted); }
+.k3-panel .bypass-row { margin: 6px 0; }
+.k3-panel .bypass-row .toggle { display: flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; }
+.k3-panel .bypass-row .hint { margin: 0; }
 body[data-view="log"] [data-view="run"],
 body[data-view="log"] [data-view="config"],
 body[data-view="run"] [data-view="log"],
@@ -258,7 +261,7 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
     <script src="/popup.js"></script>
     <script src="/js/jquery.js"></script>
     <script src="/form.js"></script>
-    <script defer src="/res/k3clash-ui.js?v=0.1.6"></script>
+    <script defer src="/res/k3clash-ui.js?v=0.1.7"></script>
 </head>
 <body class="k3-page">
 <div id="TopBanner"></div>
@@ -322,6 +325,11 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
             </div>
         </div>
         <p class="hint">切换工作模式后立即保存并重启内核生效。</p>
+        <div class="actions bypass-row">
+            <label class="toggle"><input type="checkbox" id="bypass-chn" role="switch" disabled><span>大陆直连绕过内核</span></label>
+            <span id="bypass-chn-info" class="hint">—</span>
+        </div>
+        <p class="hint">开启后，目标为中国大陆 IP 的 TCP 连接由内核 NAT 直通、不进 Clash 用户态，降低 CPU 占用；网段列表每 7 天自动更新。注意：强制代理名单对「解析到大陆 IP 的目标」不生效；国外流量与 fake-ip 域名不受影响。</p>
         <div id="workmode-guide" class="mode-guide">
             <div id="guide-socks" class="mode-guide-block" hidden>
                 <dl class="mode-endpoint">
@@ -386,6 +394,20 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
                 <button id="editor-cancel" type="button">取消</button>
             </div>
         </div>
+    </section>
+
+    <section aria-labelledby="custom-title" data-view="config">
+        <h2 id="custom-title">自定义分流名单</h2>
+        <p class="hint">每行一个域名 / IP / CIDR，或 Clash 规则表达式（例如 <code>DOMAIN-SUFFIX,example.com</code>、<code>IP-CIDR,10.0.0.0/8</code>）。<code>#</code> 开头为注释。直连名单优先级高于强制代理名单；保存后自动重启内核生效。</p>
+        <div class="field-grid">
+            <label>不走代理（白名单 / 直连）<textarea id="custom-direct" rows="9" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="例如：&#10;company.example&#10;192.168.99.0/24&#10;DOMAIN-SUFFIX,internal.example"></textarea></label>
+            <label>强制走代理（黑名单 / 代理）<textarea id="custom-proxy" rows="9" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="例如：&#10;example.com&#10;1.2.3.0/24&#10;DOMAIN-SUFFIX,blocked.example"></textarea></label>
+        </div>
+        <div class="actions">
+            <button class="primary" id="custom-save" type="button" disabled>保存并生效</button>
+            <button id="custom-reload" type="button" disabled>重新载入</button>
+        </div>
+        <p class="hint">裸域名按「域名后缀」匹配（含子域）；裸 IP / CIDR 按 IP 段匹配。名单对所有配置模式（订阅 / YAML）都生效，且排在原配置规则之前。</p>
     </section>
 
     <section aria-labelledby="panel-title" data-view="run">

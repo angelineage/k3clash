@@ -5,7 +5,8 @@ action=$2
 handler=/koolshare/k3clash/control.sh
 case "$action" in
     status|toggle|sub-update|log|log-clear|restart|update-apply|update-status) ;;
-    save-mode|save-secret|sub-add|sub-del|sub-use|yaml-import|yaml-get|yaml-edit|yaml-del|yaml-use) ;;
+    save-mode|save-secret|save-bypass|sub-add|sub-del|sub-use|yaml-import|yaml-get|yaml-edit|yaml-del|yaml-use) ;;
+    rules-get|rules-save) ;;
     *) exit 1 ;;
 esac
 response=$("$handler" "$action" "$3" "$4" "$5" "$6" 2>/dev/null)

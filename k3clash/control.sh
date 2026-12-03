@@ -16,6 +16,13 @@ core=$root/mihomo
 cfg=$run/config.yaml
 service_log=$run/service.log
 plugin_log=$run/plugin.log
+# 用户自定义分流名单（JFFS 持久化）：每行一个域名/IP/CIDR 或 Clash 规则表达式
+rules_direct=$data/rules-direct
+rules_proxy=$data/rules-proxy
+# 大陆直连绕过：网段列表缓存与 ipset 名
+chn_list=$data/china_ip_list.txt
+chn_time=$data/china_ip_list.time
+chn_set=k3clash_chn
 
 mixed_port=7890
 redir_port=7892
@@ -40,6 +47,7 @@ core_version=$(cat "$data/core-version" 2>/dev/null)
 load_settings() {
     enabled=0
     proxy_mode=auto
+    bypass_chn=0
     sub_name=
     sub_url=
     secret=
@@ -51,6 +59,7 @@ load_settings() {
     [ -r "$data/settings" ] && . "$data/settings"
     case "$proxy_mode" in auto|socks|gateway) ;; *) proxy_mode=auto ;; esac
     [ "$enabled" = 1 ] || enabled=0
+    case "$bypass_chn" in 1) ;; *) bypass_chn=0 ;; esac
     case "$log_level" in info|warning|error|silent) ;; *) log_level=warning ;; esac
     case "$active_type" in sub|yaml) ;; *) active_type=; active_id= ;; esac
     # 老版本迁移：单个订阅字段收进订阅列表并设为当前配置
@@ -70,6 +79,7 @@ load_settings() {
 write_settings() {
     printf "enabled=%s\n" "$enabled" > "$data/settings.new" &&
         printf "proxy_mode=%s\n" "$proxy_mode" >> "$data/settings.new" &&
+        printf "bypass_chn=%s\n" "$bypass_chn" >> "$data/settings.new" &&
         printf "sub_name='%s'\n" "$sub_name" >> "$data/settings.new" &&
         printf "sub_url='%s'\n" "$sub_url" >> "$data/settings.new" &&
         printf "secret='%s'\n" "$secret" >> "$data/settings.new" &&
@@ -251,6 +261,10 @@ write_managed() { # $1=effective_mode
     #   3) P2P 与主机联机：STUN 要拿真实公网映射，假 IP 直接打不通。
     # 其余域名一律走 fake-ip —— 越多真实解析，DNS 延迟和泄漏面越大。
     printf '  fake-ip-filter:\n'
+    # 大陆绕过开启时，大陆域名先于其它条目拿真实 IP，配合 ipset RETURN 直通
+    if bypass_chn_on; then
+        printf '    - "geosite:cn"\n'
+    fi
     printf '    - "*.lan"\n'
     printf '    - "*.local"\n'
     printf '    - "+.local"\n'
@@ -277,6 +291,9 @@ write_managed() { # $1=effective_mode
     printf '    - "+.pool.ntp.org"\n'
     printf '    - "+.ntp.aliyun.com"\n'
     printf '    - "+.market.xiaomi.com"\n'
+    # 直连名单里的域名也用真实 IP 解析：拿到 fake IP 时 IP-CIDR 直连规则
+    # 匹配不到，DNS 层先放行更稳；强制代理名单不需要，保持 fake-ip 提速。
+    fake_ip_filter_entries
     printf '  default-nameserver:\n'
     printf '    - 223.5.5.5\n'
     printf '    - 119.29.29.29\n'
@@ -333,6 +350,154 @@ write_managed() { # $1=effective_mode
     fi
 }
 
+# ---------- 用户自定义分流名单 ----------
+# 两个名单都是 JFFS 上的纯文本，每行一个条目：
+#   example.com                 → DOMAIN-SUFFIX（含子域）
+#   1.2.3.0/24                  → IP-CIDR(...,no-resolve)
+#   DOMAIN-SUFFIX,example.com   → 按 Clash 规则类型透传，策略由所在名单决定
+# # 开头是注释，空行忽略。直连名单始终排在强制代理名单前面。
+
+rules_clean_line() {
+    printf '%s' "$1" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+# YAML 订阅的代理组名不固定（当前配置叫「代理选择」），从现有 rules 之前的
+# proxy-groups 里取第一个 select 组；subscription 模式由 write_managed 生成 Proxy。
+proxy_policy_name() {
+    local name=
+    if [ "$active_type" = yaml ]; then
+        name=$(awk '
+            /^[[:space:]]*proxy-groups:[[:space:]]*$/ { inpg=1; next }
+            inpg && /^[A-Za-z]/ && $0 !~ /^[[:space:]]/ { exit }
+            inpg && $0 ~ /^[[:space:]]*-[[:space:]]*name:/ {
+                sub(/^[[:space:]]*-[[:space:]]*name:[[:space:]]*/, "")
+                sub(/[[:space:]]+#.*$/, "")
+                print; exit
+            }
+        ' "$cfg" 2>/dev/null)
+        name=$(printf '%s' "$name" | tr -d '"')
+    fi
+    [ -n "$name" ] || name=Proxy
+    printf '%s' "$name"
+}
+
+# 把名单文件展开成 rules 列表项（缩进与现有 rules: 对齐由 inject 处理）
+rules_expand() {
+    local file=$1 policy=$2 line key arg
+    [ -f "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(rules_clean_line "$line")
+        case "$line" in ''|'#'*) continue ;; esac
+        case "$line" in
+            *,*)
+                key=${line%%,*}
+                arg=${line#*,}
+                case "$key" in
+                    DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD|GEOSITE|GEOIP|IP-CIDR|IP-CIDR6|PROCESS-NAME|DST-PORT|SRC-PORT)
+                        printf -- '- %s,%s,%s\n' "$key" "$arg" "$policy"
+                        ;;
+                esac
+                ;;
+            *)
+                case "$line" in
+                    *.*|*:*)
+                        if printf '%s' "$line" | grep -qE '^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$'; then
+                            printf -- '- IP-CIDR,%s,%s,no-resolve\n' "$line" "$policy"
+                        elif printf '%s' "$line" | grep -qE '^[0-9A-Fa-f:]+(/[0-9]+)?$'; then
+                            printf -- '- IP-CIDR6,%s,%s,no-resolve\n' "$line" "$policy"
+                        else
+                            case "$line" in '*.'*) line=${line#*.} ;; esac
+                            printf -- '- DOMAIN-SUFFIX,%s,%s\n' "$line" "$policy"
+                        fi
+                        ;;
+                    *) printf -- '- DOMAIN,%s,%s\n' "$line" "$policy" ;;
+                esac
+                ;;
+        esac
+    done < "$file"
+}
+
+# 直连域名不走 fake-ip：否则 DNS 返回 198.18.x.x，IP-CIDR 直连规则匹配不到。
+fake_ip_filter_entries() {
+    local line key arg
+    [ -f "$rules_direct" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(rules_clean_line "$line")
+        case "$line" in ''|'#'*) continue ;; esac
+        case "$line" in
+            *,*)
+                key=${line%%,*}
+                arg=${line#*,}
+                arg=${arg%%,*}
+                case "$key" in
+                    DOMAIN|DOMAIN-SUFFIX) printf '    - "+.%s"\n' "$arg" ;;
+                esac
+                ;;
+            *)
+                printf '%s' "$line" | grep -qE '^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$' && continue
+                printf '%s' "$line" | grep -qE '^[0-9A-Fa-f:]+(/[0-9]+)?$' && continue
+                case "$line" in '*.'*) line=${line#*.} ;; esac
+                printf '    - "+.%s"\n' "$line"
+                ;;
+        esac
+    done < "$rules_direct"
+}
+
+# 在现有 rules: 后面插入自定义规则；没有 rules: 时追加一个顶层 rules 块。
+inject_custom_rules() {
+    local proxy_policy rules tmp_rules tmp_cfg rule_indent
+    proxy_policy=$(proxy_policy_name)
+    # 订阅生成的规则缩进两个空格，YAML 订阅里的规则常在列 0；混用缩进会让
+    # yaml.v3 报「did not find expected key」，所以按现有第一条规则对齐。
+    rule_indent=$(awk '
+        /^rules:/ { inrules=1; next }
+        inrules && /^[ \t]*-[ \t]/ { match($0, /^[ \t]*/); print substr($0, 1, RLENGTH); exit }
+        inrules && /^[A-Za-z]/ { exit }
+    ' "$cfg" 2>/dev/null)
+    rules=$( { rules_expand "$rules_direct" DIRECT; rules_expand "$rules_proxy" "$proxy_policy"; } |
+        sed "s/^/$rule_indent/" )
+    [ -n "$rules" ] || return 0
+    tmp_rules=$run/custom-rules.$$
+    tmp_cfg=$run/config.custom.$$
+    printf '%s\n' "$rules" > "$tmp_rules" 2>/dev/null || return 1
+    awk -v f="$tmp_rules" '
+        BEGIN { while ((getline l < f) > 0) ins = ins l "\n" }
+        { print }
+        !done && $0 ~ /^rules:[[:space:]]*(#.*)?$/ { printf "%s", ins; done=1 }
+        END { if (!done) { print "rules:"; printf "%s", ins } }
+    ' "$cfg" > "$tmp_cfg" 2>/dev/null || {
+        rm -f "$tmp_rules" "$tmp_cfg"
+        return 1
+    }
+    mv -f "$tmp_cfg" "$cfg" 2>/dev/null || {
+        rm -f "$tmp_rules" "$tmp_cfg"
+        return 1
+    }
+    rm -f "$tmp_rules"
+    return 0
+}
+
+rules_validate_file() {
+    local f=$1 line key
+    [ -f "$f" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(rules_clean_line "$line")
+        case "$line" in ''|'#'*) continue ;; esac
+        case "$line" in *'"'*|*"'"*|*'`'*|*'\'*|*$'\t'*) return 1 ;; esac
+        [ "${#line}" -le 512 ] || return 1
+        case "$line" in
+            *,*)
+                key=${line%%,*}
+                case "$key" in
+                    DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD|GEOSITE|GEOIP|IP-CIDR|IP-CIDR6|PROCESS-NAME|DST-PORT|SRC-PORT) ;;
+                    *) return 1 ;;
+                esac
+                ;;
+        esac
+    done < "$f"
+    return 0
+}
+
 gen_config() {
     local eff
     ensure_run || { fail storage; return 1; }
@@ -344,6 +509,7 @@ gen_config() {
         : > "$cfg" 2>/dev/null || { fail storage; return 1; }
     fi
     write_managed "$eff" >> "$cfg" 2>/dev/null || { fail storage; return 1; }
+    inject_custom_rules || { fail storage; return 1; }
     return 0
 }
 
@@ -353,15 +519,79 @@ gen_config() {
 
 fw_lan() { nvram get lan_ifname 2>/dev/null; }
 
+# ---------- 大陆直连绕过 ----------
+# 思路：DNS 层给大陆域名回真实 IP（fake-ip-filter 加 geosite:cn），防火墙层把
+# 大陆网段灌进 ipset 并在 TCP REDIRECT 之前 RETURN —— 这部分连接由内核 NAT
+# 直通，不再进 mihomo 用户态。强制代理名单里的大陆域名会拿到真实 IP 而被绕过，
+# 这是本功能与强制代理名单的已知冲突（海外目标不受影响）。
+
+chn_urls='https://fastly.jsdelivr.net/gh/17mon/china_ip_list@master/china_ip_list.txt
+https://testingcf.jsdelivr.net/gh/17mon/china_ip_list@master/china_ip_list.txt'
+
+bypass_chn_on() {
+    [ "$bypass_chn" = 1 ] && [ -s "$chn_list" ]
+}
+
+chn_refresh() {
+    local now ts url ok=0 n
+    now=$(date +%s)
+    ts=$(cat "$chn_time" 2>/dev/null)
+    case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+    # 缓存 7 天内直接用；下载失败但缓存还在也继续用旧数据
+    if [ -s "$chn_list" ] && [ $((now - ts)) -lt 604800 ]; then
+        return 0
+    fi
+    for url in $chn_urls; do
+        rm -f "$run/chn.new"
+        curl -s -m 25 -o "$run/chn.new" "$url" 2>/dev/null || continue
+        [ -s "$run/chn.new" ] || continue
+        n=$(awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {c++} END{print c+0}' "$run/chn.new" 2>/dev/null)
+        [ "${n:-0}" -ge 1000 ] || continue
+        mv -f "$run/chn.new" "$chn_list" 2>/dev/null || continue
+        printf '%s\n' "$now" > "$chn_time" 2>/dev/null
+        log_plugin 信息 "大陆绕过网段列表已更新（$n 条）"
+        ok=1
+        break
+    done
+    rm -f "$run/chn.new"
+    if [ "$ok" = 0 ] && [ ! -s "$chn_list" ]; then
+        log_plugin 警告 "大陆绕过：网段列表下载失败且无缓存，本次按不绕过运行"
+        return 1
+    fi
+    return 0
+}
+
+chn_ipset_load() {
+    ipset -exist create "$chn_set" hash:net family inet maxelem 16384 2>/dev/null || return 1
+    awk -v s="$chn_set" '{print "add", s, $1}' "$chn_list" 2>/dev/null |
+        ipset -exist restore 2>/dev/null || return 1
+    return 0
+}
+
 fw_add() {
-    local lan cidr
+    local lan cidr lan_ip
     lan=$(fw_lan)
     case "$lan" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+    lan_ip=$(nvram get lan_ipaddr 2>/dev/null)
     iptables -t nat -N "$fw_chain" 2>/dev/null || iptables -t nat -F "$fw_chain"
+    # DNS to the router itself must be redirected before the private-range
+    # RETURN rules, otherwise clients resolve through dnsmasq and get poisoned IPs.
+    case "$lan_ip" in ''|*[!0-9.]*) ;; *)
+        iptables -t nat -A "$fw_chain" -d "$lan_ip" -p udp --dport 53 -j REDIRECT --to-ports "$dns_port" || return 1
+        iptables -t nat -A "$fw_chain" -d "$lan_ip" -p tcp --dport 53 -j REDIRECT --to-ports "$dns_port" || return 1 ;;
+    esac
     for cidr in 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
         172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
         iptables -t nat -A "$fw_chain" -d "$cidr" -j RETURN || return 1
     done
+    # 大陆网段先 RETURN（内核 NAT 直通），必须在 TCP REDIRECT 之前
+    if bypass_chn_on; then
+        if chn_ipset_load; then
+            iptables -t nat -A "$fw_chain" -m set --match-set "$chn_set" dst -j RETURN || return 1
+        else
+            log_plugin 警告 "大陆绕过：ipset 加载失败，本次 TCP 全量进内核"
+        fi
+    fi
     iptables -t nat -A "$fw_chain" -p tcp -j REDIRECT --to-ports "$redir_port" || return 1
     iptables -t nat -A "$fw_chain" -p udp --dport 53 -j REDIRECT --to-ports "$dns_port" || return 1
     iptables -t nat -C PREROUTING -i "$lan" -j "$fw_chain" 2>/dev/null ||
@@ -522,6 +752,9 @@ start_runtime_locked() {
     fi
     printf '%s\n' "$eff" > "$run/effective-mode"
     if [ "$eff" = gateway ]; then
+        if [ "$bypass_chn" = 1 ]; then
+            chn_refresh || :
+        fi
         fw_add || { stop_runtime; fail firewall; return 1; }
     fi
     rm -f "$run/error"
@@ -590,7 +823,10 @@ api_status() {
     done
     lan_ip=$(nvram get lan_ipaddr 2>/dev/null)
     last_log=$(tail -n 1 "$plugin_log" 2>/dev/null)
-    printf '{"ok":true,"enabled":%s,"running":%s,"error":"%s","mode":"%s","effective":"%s","router_mode":"%s","router_sw":"%s","plugin":"%s","core":"%s","secret":"%s","lan_ip":"%s","last_log":"%s","active":{"type":"%s","id":"%s","name":"%s"},"subs":[%s],"yamls":[%s],"sub":{"url":"%s","url_set":%s,"nodes":%s,"updated":"%s"},"fw":%s,"ports":{"mixed":%s,"redir":%s,"controller":%s,"dns":%s}}' \
+    chn_entries=0
+    [ -s "$chn_list" ] && chn_entries=$(wc -l < "$chn_list" 2>/dev/null | tr -d ' ')
+    case "$chn_entries" in ''|*[!0-9]*) chn_entries=0 ;; esac
+    printf '{"ok":true,"enabled":%s,"running":%s,"error":"%s","mode":"%s","effective":"%s","router_mode":"%s","router_sw":"%s","plugin":"%s","core":"%s","secret":"%s","lan_ip":"%s","last_log":"%s","active":{"type":"%s","id":"%s","name":"%s"},"subs":[%s],"yamls":[%s],"sub":{"url":"%s","url_set":%s,"nodes":%s,"updated":"%s"},"fw":%s,"bypass_chn":%s,"chn_entries":%s,"ports":{"mixed":%s,"redir":%s,"controller":%s,"dns":%s}}' \
         "$(jbool "$enabled")" "$(jbool "$run_state")" "$(jstr "${err:-}")" "$proxy_mode" "$eff" \
         "$(router_mode)" "$(nvram get sw_mode 2>/dev/null)" "$(jstr "$plugin_version")" \
         "$(jstr "$core_version")" "$(jstr "$secret")" "$(jstr "$lan_ip")" "$(jstr "$last_log")" \
@@ -598,6 +834,7 @@ api_status() {
         "$subs_json" "$yamls_json" \
         "$(jstr "$active_url")" "$(jbool "${active_url:+1}")" "$sub_nodes" "$(jstr "$sub_updated")" \
         "$(fw_present && printf true || printf false)" \
+        "$(jbool "$bypass_chn")" "$chn_entries" \
         "$mixed_port" "$redir_port" "$controller_port" "$dns_port"
 }
 
@@ -637,6 +874,27 @@ api_save_secret() {
     write_settings || { printf '{"ok":false,"error":"storage"}'; return 1; }
     log_plugin 信息 "外部控制密钥已更新"
     restart_if_running || return 1
+    printf '{"ok":true}'
+}
+
+api_save_bypass() {
+    local want=$1
+    case "$want" in 0|1) ;; *) printf '{"ok":false,"error":"mode"}'; return 1 ;; esac
+    load_settings
+    if [ "$bypass_chn" = "$want" ]; then
+        printf '{"ok":true}'
+        return 0
+    fi
+    bypass_chn=$want
+    write_settings || { printf '{"ok":false,"error":"storage"}'; return 1; }
+    if [ "$want" = 1 ]; then
+        [ "$(effective_mode)" = gateway ] && chn_refresh || :
+    else
+        # 关闭时清空集合，释放几百 KB 内存
+        ipset flush "$chn_set" 2>/dev/null
+    fi
+    log_plugin 信息 "大陆直连绕过内核：$([ "$want" = 1 ] && echo 开启 || echo 关闭)"
+    restart_if_running || { printf '{"ok":false,"error":"restart"}'; return 1; }
     printf '{"ok":true}'
 }
 
@@ -963,6 +1221,110 @@ api_log_clear() {
     printf '{"ok":true}'
 }
 
+# ---------- 自定义分流名单 API ----------
+
+api_rules_get() {
+    local direct= proxy=
+    [ -f "$rules_direct" ] && direct=$(cat "$rules_direct" 2>/dev/null)
+    [ -f "$rules_proxy" ] && proxy=$(cat "$rules_proxy" 2>/dev/null)
+    printf '{"ok":true,"direct":"%s","proxy":"%s"}' "$(jlog "$direct")" "$(jlog "$proxy")"
+}
+
+api_rules_save() {
+    # 名单正文经 /_upload 传入：软件中心拼 API 参数时不会给含换行/# 的文本加引号，
+    # 直接当参数传会被 shell 截断。这里只接收两个上传令牌与字节数。
+    local dtok=$1 dsize=$2 ptok=$3 psize=$4
+    local du=/tmp/upload/k3clash-yaml-$dtok.yaml pu=/tmp/upload/k3clash-yaml-$ptok.yaml
+    local dt=$data/rules-direct.new pt=$data/rules-proxy.new
+    local dbak=$run/rules-direct.bak pbak=$run/rules-proxy.bak
+    local test_out rc=1 reason
+    case "$dtok$ptok" in ''|*[!0-9A-Za-z]*) printf '{"ok":false,"error":"invalid"}'; return 1 ;; esac
+    case "$dsize$psize" in ''|*[!0-9]*) printf '{"ok":false,"error":"invalid"}'; return 1 ;; esac
+    [ "$dsize" -ge 0 ] && [ "$dsize" -le 16384 ] &&
+        [ "$psize" -ge 0 ] && [ "$psize" -le 16384 ] || {
+        rm -f "$du" "$pu"
+        printf '{"ok":false,"error":"invalid"}'; return 1
+    }
+    [ -f "$du" ] && [ ! -L "$du" ] && [ "$dsize" = "$(wc -c < "$du" 2>/dev/null | tr -d ' ')" ] &&
+        [ -f "$pu" ] && [ ! -L "$pu" ] && [ "$psize" = "$(wc -c < "$pu" 2>/dev/null | tr -d ' ')" ] || {
+        rm -f "$du" "$pu"
+        printf '{"ok":false,"error":"upload"}'; return 1
+    }
+    cp -f "$du" "$dt" 2>/dev/null || {
+        rm -f "$du" "$pu"; printf '{"ok":false,"error":"storage"}'; return 1
+    }
+    cp -f "$pu" "$pt" 2>/dev/null || {
+        rm -f "$du" "$pu" "$dt"; printf '{"ok":false,"error":"storage"}'; return 1
+    }
+    rm -f "$du" "$pu"
+    [ "$(wc -l < "$dt" 2>/dev/null | tr -d ' ')" -le 200 ] &&
+        [ "$(wc -l < "$pt" 2>/dev/null | tr -d ' ')" -le 200 ] &&
+        rules_validate_file "$dt" && rules_validate_file "$pt" || {
+        rm -f "$dt" "$pt"
+        printf '{"ok":false,"error":"invalid"}'; return 1
+    }
+    if [ -f "$rules_direct" ]; then
+        cp -p "$rules_direct" "$dbak" 2>/dev/null || {
+            rm -f "$dt" "$pt"; printf '{"ok":false,"error":"storage"}'; return 1
+        }
+    else
+        : > "$dbak" 2>/dev/null || {
+            rm -f "$dt" "$pt"; printf '{"ok":false,"error":"storage"}'; return 1
+        }
+    fi
+    if [ -f "$rules_proxy" ]; then
+        cp -p "$rules_proxy" "$pbak" 2>/dev/null || {
+            rm -f "$dt" "$pt"; printf '{"ok":false,"error":"storage"}'; return 1
+        }
+    else
+        : > "$pbak" 2>/dev/null || {
+            rm -f "$dt" "$pt"; printf '{"ok":false,"error":"storage"}'; return 1
+        }
+    fi
+    mv -f "$dt" "$rules_direct" 2>/dev/null || {
+        rm -f "$dt" "$pt"; printf '{"ok":false,"error":"storage"}'; return 1
+    }
+    mv -f "$pt" "$rules_proxy" 2>/dev/null || {
+        rm -f "$pt"
+        if [ -s "$dbak" ]; then mv -f "$dbak" "$rules_direct" 2>/dev/null
+        else rm -f "$rules_direct"; fi
+        printf '{"ok":false,"error":"storage"}'; return 1
+    }
+    if gen_config; then
+        test_out=$("$core" -t -d "$data" -f "$cfg" 2>&1) && rc=0
+    else
+        rc=1
+    fi
+    if [ "$rc" != 0 ]; then
+        if [ -s "$dbak" ]; then mv -f "$dbak" "$rules_direct" 2>/dev/null
+        else rm -f "$rules_direct"; fi
+        if [ -s "$pbak" ]; then mv -f "$pbak" "$rules_proxy" 2>/dev/null
+        else rm -f "$rules_proxy"; fi
+        gen_config >/dev/null 2>&1 || :
+        reason=$(printf '%s\n' "$test_out" | grep -E 'level=(error|fatal)' | tail -n 1 |
+            sed -e 's/^.*msg="//' -e 's/"$//' | cut -c1-200)
+        [ -n "$reason" ] || reason=$(printf '%s\n' "$test_out" | grep -v '^$' | tail -n 1 | cut -c1-200)
+        log_plugin 错误 "自定义分流名单预检失败，已保留原名单"
+        printf '{"ok":false,"error":"invalid","reason":"%s"}' "$(jstr "$reason")"
+        return 1
+    fi
+    log_plugin 信息 "自定义分流名单已保存（直连 $(wc -l < "$rules_direct" | tr -d ' ') 行，代理 $(wc -l < "$rules_proxy" | tr -d ' ') 行）"
+    if ! restart_if_running; then
+        # 预检通过但重启失败也回滚：宁可保留旧名单，也不能把代理停掉。
+        if [ -s "$dbak" ]; then mv -f "$dbak" "$rules_direct" 2>/dev/null
+        else rm -f "$rules_direct"; fi
+        if [ -s "$pbak" ]; then mv -f "$pbak" "$rules_proxy" 2>/dev/null
+        else rm -f "$rules_proxy"; fi
+        gen_config >/dev/null 2>&1 || :
+        start_runtime >/dev/null 2>&1 || :
+        rm -f "$dbak" "$pbak"
+        log_plugin 错误 "自定义分流名单应用失败，已回滚并尝试恢复内核"
+        printf '{"ok":false,"error":"restart"}'; return 1
+    fi
+    rm -f "$dbak" "$pbak"
+    printf '{"ok":true}'
+}
+
 # ---------- 插件自更新 ----------
 # 浏览器从 GitHub release 下载离线包并经 /_upload 传到这里；本函数只做
 # 校验、解包和拉起安装器（detached），真正安装由包内 install.sh 在后台完成
@@ -1074,6 +1436,8 @@ case "$action" in
         ( sleep 30; "$0" watch >/dev/null 2>&1 ) &
         ;;
     status) api_status ;;
+    rules-get) api_rules_get ;;
+    rules-save) api_rules_save "$1" "$2" "$3" "$4" ;;
     update-apply)
         if update_apply "$1" "$2"; then exit 0; fi ;;
     update-status) update_status ;;
@@ -1083,6 +1447,7 @@ case "$action" in
     log-clear) api_log_clear ;;
     save-mode) api_save_mode "$1" ;;
     save-secret) api_save_secret "$1" ;;
+    save-bypass) api_save_bypass "$1" ;;
     sub-add) api_sub_add "$1" "$2" ;;
     sub-del) api_sub_del "$1" ;;
     sub-use) api_sub_use "$1" ;;

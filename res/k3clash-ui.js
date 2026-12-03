@@ -17,12 +17,14 @@
         nosub: "当前配置不是订阅。",
         provider: "订阅拉取失败，请检查地址与路由器连通性。",
         yaml: "YAML 无效：内核无法解析该配置（保留原配置不变）。",
+        rules: "自定义名单格式有误或内核预检失败（保留原名单不变）。",
         upload: "上传失败，请检查网络连接后重试。"
     };
 
     // 这些动作可能触发内核重启，给足超时
     const SLOW_ACTIONS = ["toggle", "sub-update", "sub-add", "sub-del", "sub-use",
-        "yaml-import", "yaml-edit", "yaml-del", "yaml-use", "save-mode", "save-secret"];
+        "yaml-import", "yaml-edit", "yaml-del", "yaml-use", "save-mode", "save-secret",
+        "save-bypass", "rules-save"];
 
     const element = id => document.getElementById(id);
 
@@ -150,7 +152,7 @@
         enable.checked = enabled;
 
         for (const id of ["sub-name", "sub-url", "sub-add", "secret", "save-secret",
-            "yaml-pick", "yaml-import",
+            "yaml-pick", "yaml-import", "custom-save", "custom-reload",
             "btn-add-sub", "btn-add-yaml"]) {
             element(id).disabled = false;
         }
@@ -174,6 +176,13 @@
         element("guide-socks").hidden = modeState !== "socks";
         element("guide-gateway").hidden = modeState !== "gateway";
         element("guide-off").hidden = modeState !== "off";
+
+        const bypassNode = element("bypass-chn");
+        bypassNode.disabled = false;
+        bypassNode.checked = status.bypass_chn === true;
+        element("bypass-chn-info").textContent = status.bypass_chn === true
+            ? ("已开启 · 网段列表 " + (status.chn_entries || 0) + " 条")
+            : "关闭";
 
         const panelUrl = "http://" + window.location.hostname + ":" + status.ports.controller + "/ui/";
         const panelLink = element("zashboard-url");
@@ -543,6 +552,51 @@
         }
     }
 
+    // ---------- 自定义分流名单 ----------
+
+    async function loadRules(force = false) {
+        try {
+            const data = await rpc("rules-get");
+            for (const [id, key] of [["custom-direct", "direct"], ["custom-proxy", "proxy"]]) {
+                const node = element(id);
+                if (force || (document.activeElement !== node && !node.dataset.dirty)) {
+                    node.value = data[key] || "";
+                }
+            }
+            return true;
+        } catch (error) {
+            feedback(error.message, true);
+            return false;
+        }
+    }
+
+    async function saveRules() {
+        const direct = element("custom-direct").value.trim();
+        const proxy = element("custom-proxy").value.trim();
+        busy("正在上传自定义分流名单…");
+        element("custom-save").disabled = true;
+        try {
+            // 软件中心拼 API 参数时不给含换行 / # 的文本加引号，正文必须走上传通道
+            const directBlob = new Blob([direct], { type: "text/plain;charset=UTF-8" });
+            const proxyBlob = new Blob([proxy], { type: "text/plain;charset=UTF-8" });
+            let dToken = await uploadFile(directBlob);
+            let pToken = await uploadFile(proxyBlob);
+            while (pToken === dToken) pToken = await uploadFile(proxyBlob);
+            busy("正在校验名单并重启内核…");
+            await rpc("rules-save", dToken, String(directBlob.size),
+                pToken, String(proxyBlob.size));
+            await loadRules(true);
+            await refresh();
+            await loadLog();
+            feedback("自定义分流名单已保存并生效。");
+        } catch (error) {
+            feedback(error.message, true);
+            await loadRules(true);
+        } finally {
+            element("custom-save").disabled = false;
+        }
+    }
+
     // ---------- 日志（增量拉取：offset 断点续传，只传新增行） ----------
 
     let logTimer = null;
@@ -760,6 +814,31 @@
         element("sub-form-close").addEventListener("click", () => { element("sub-form").hidden = true; });
         element("yaml-form-close").addEventListener("click", () => { element("yaml-form").hidden = true; });
 
+        // 大陆直连绕过内核
+        element("bypass-chn").addEventListener("change", async event => {
+            const want = event.target.checked ? "1" : "0";
+            event.target.disabled = true;
+            busy(want === "1" ? "开启大陆直连绕过…" : "关闭大陆直连绕过…");
+            try {
+                await rpc("save-bypass", want);
+                await refresh();
+                await loadLog();
+                feedback(want === "1" ? "大陆直连绕过已开启。" : "大陆直连绕过已关闭。");
+            } catch (error) {
+                feedback(error.message, true);
+                await refresh();
+            }
+        });
+
+        // 自定义分流名单
+        for (const id of ["custom-direct", "custom-proxy"]) {
+            element(id).addEventListener("input", () => { element(id).dataset.dirty = "1"; });
+        }
+        element("custom-save").addEventListener("click", () => { void saveRules(); });
+        element("custom-reload").addEventListener("click", async () => {
+            if (await loadRules(true)) feedback("名单已从路由器重新载入。");
+        });
+
         // YAML 编辑器
         element("editor-save").addEventListener("click", saveEditor);
         element("editor-cancel").addEventListener("click", closeEditor);
@@ -797,7 +876,7 @@
     const initialView = window.location.hash === "#log" ? "log"
         : window.location.hash === "#config" ? "config" : "run";
     switchView(initialView);
-    refresh(false).then(() => { loadLog(); void checkUpdate(); });
+    refresh(false).then(() => { loadLog(); void checkUpdate(); void loadRules(); });
     // 状态区 30 秒轮询：页面隐藏时暂停，回来立即补一次
     setInterval(() => {
         if (document.hidden) return;

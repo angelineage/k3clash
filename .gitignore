@@ -3,3 +3,5 @@
 backups/
 *.bak
 *.bak.*
+# 发布产物不入库，见 GitHub Releases
+dist/
