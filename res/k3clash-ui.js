@@ -630,10 +630,11 @@
             node.textContent = "暂无日志";
             return;
         }
-        const stick = node.scrollTop + node.clientHeight >= node.scrollHeight - 24;
+        // 最新日志在最上：倒序遍历，打开时停在顶部
         let shown = 0;
         const frag = document.createDocumentFragment();
-        for (const line of logLines) {
+        for (let i = logLines.length - 1; i >= 0; i--) {
+            const line = logLines[i];
             const lower = line.toLowerCase();
             // 插件日志格式：`时间 [信息/警告/错误] 消息`；内核失败时附加的原生输出按 level 着色
             const isErr = /\[错误\]|level=(error|fatal)|fata\[/.test(lower);
@@ -652,7 +653,7 @@
             frag.append(empty);
         }
         node.append(frag);
-        if (stick) node.scrollTop = node.scrollHeight;
+        node.scrollTop = 0;
     }
 
     // ---------- 视图切换（运行状态 / 运行日志，参照 OpenClash 的页签） ----------

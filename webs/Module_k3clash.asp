@@ -261,7 +261,7 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
     <script src="/popup.js"></script>
     <script src="/js/jquery.js"></script>
     <script src="/form.js"></script>
-    <script defer src="/res/k3clash-ui.js?v=0.1.7"></script>
+    <script defer src="/res/k3clash-ui.js?v=0.1.11"></script>
 </head>
 <body class="k3-page">
 <div id="TopBanner"></div>
