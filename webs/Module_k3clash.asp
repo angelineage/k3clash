@@ -131,9 +131,6 @@ body.k3-page { background-color: #21333e; }
 .endpoint-card { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 7px 9px; background: var(--inset); border: 1px solid var(--line); border-radius: 5px; }
 .endpoint-card dt { color: var(--muted); font-size: 12px; }
 .endpoint-card dd { margin: 0; color: var(--metric-value); font: 13px Consolas, monospace; font-weight: 700; overflow-wrap: anywhere; }
-.sub-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin: 10px 0 0; color: var(--muted); font-size: 12px; }
-.sub-line b { color: var(--ink); font-variant-numeric: tabular-nums; }
-.sub-line .sub-updated { font: 11px Consolas, monospace; }
 .k3-panel .k3-brand .toggle { display: flex; align-items: center; gap: 6px; margin: 0 0 0 6px; white-space: nowrap; }
 .k3-tabs { display: flex; align-items: center; gap: 4px; margin: 0 0 12px; padding: 0 2px; border-bottom: 1px solid var(--line); }
 .k3-tabs button {
@@ -261,7 +258,7 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
     <script src="/popup.js"></script>
     <script src="/js/jquery.js"></script>
     <script src="/form.js"></script>
-    <script defer src="/res/k3clash-ui.js?v=0.1.11"></script>
+    <script defer src="/res/k3clash-ui.js?v=0.1.8"></script>
 </head>
 <body class="k3-page">
 <div id="TopBanner"></div>

@@ -29,7 +29,7 @@ log "开始安装 K3 Clash ${ver:-未知版本}"
 
 # ---------- 包完整性 ----------
 for f in k3clash/mihomo k3clash/control.sh k3clash/hook.sh k3clash/version \
-         k3clash/data/geoip.metadb k3clash/data/GeoSite.dat \
+         k3clash/data/GeoIP.dat k3clash/data/GeoSite.dat \
          webs/Module_k3clash.asp res/k3clash-ui.js; do
     [ -f "$BASE/$f" ] || fail_install "安装包不完整，缺少 $f（压缩包可能未完整解压）"
 done
@@ -92,7 +92,13 @@ if [ "$KEEP_DATA" = "1" ]; then
 else
     log "首次安装，写入默认设置"
 fi
-put "$BASE/k3clash/data/geoip.metadb" /koolshare/k3clash/data/geoip.metadb
+# 旧版本遗留的 geoip.metadb（408KB，实为 geosite 数据，GEOIP 规则根本用不上）：
+# 升级时顺手清掉，避免占着 JFFS 又被误当成 GeoIP 库。
+rm -f /koolshare/k3clash/data/geoip.metadb
+# GeoIP.dat 23.8MB：mihomo 的 GEOIP 规则只认这个（geoip.metadb 是 geosite 数据，
+# 拿它当 GeoIP 用会导致规则 size=0、静默不匹配）。旧库已占 23.8MB，JFFS 放不下
+# .new 双份，只能直接覆盖。
+put "$BASE/k3clash/data/GeoIP.dat" /koolshare/k3clash/data/GeoIP.dat
 put "$BASE/k3clash/data/GeoSite.dat" /koolshare/k3clash/data/GeoSite.dat
 # 面板资源：先把旧目录挪走，写入失败则回滚，避免半套资源导致面板打不开
 ui_old=/koolshare/k3clash/data/ui.old

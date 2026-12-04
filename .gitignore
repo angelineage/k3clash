@@ -5,3 +5,6 @@ backups/
 *.bak.*
 # 发布产物不入库，见 GitHub Releases
 dist/
+# Python 运行缓存不入库
+__pycache__/
+*.pyc

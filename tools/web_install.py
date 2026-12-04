@@ -10,7 +10,7 @@
 
 用法：
     K3_PASS=xxx python tools/web_install.py dist/k3clash-offline-install-X.tar.gz
-    可选环境变量：K3_HOST（默认 http://192.168.10.232）、K3_USER（默认 Nao）
+    可选环境变量：K3_HOST（默认 http://192.168.50.1）、K3_USER（默认 Nao）
 
 退出码：0 安装成功 / 1 登录失败 / 2 超时 / 3 安装失败（软件中心日志报错）
 """
@@ -53,7 +53,7 @@ NAME = os.path.basename(pkg)
 SIZE = os.path.getsize(pkg)
 
 cj = http.cookiejar.CookieJar()
-# 内网直连：环境里的 http_proxy/https_proxy 会把 192.168.10.232 也送去代理，
+# 内网直连：环境里的 http_proxy/https_proxy 会把 192.168.50.1 也送去代理，
 # 拿到代理自己的 200 页面，永远等不到 Set-Cookie。
 op = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),

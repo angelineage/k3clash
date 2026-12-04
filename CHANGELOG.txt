@@ -1,5 +1,40 @@
 K3 Clash 安装包变更记录
 
+0.1.8 (2026-12-04)
+  * 修复插件图标丢失（软件中心卡片显示「图标出走了」）：res/icon-k3clash.png
+    在 12-04 的冗余清理中被误删。当时按「ASP/JS 未引用」判定为零引用，但软件
+    中心列表页是按 /res/icon-<插件名>.png 的约定路径直接加载的，不经过页面引用。
+    图标已恢复并随包安装到 /koolshare/res 与 /www/res。
+  * 性能优化：status 不再调用 provider_meta。它要为没人读的 sub.nodes /
+    sub.updated 向内核发一次 HTTP（最长 5s 超时）外加几个 fork，而前端全仓库
+    零引用这两个字段（ASP 里 .sub-line / .sub-updated 只剩 CSS，DOM 元素早已
+    不在）。页面开着时 status 每 30 秒轮询一次，这部分开销纯属浪费。status
+    JSON 相应移除零消费者的 sub 对象；节点数仍由 sub-update 按需返回。
+  * 清理死代码：has_listener 移除 UDP 分支（放弃 TPROXY 后已无调用者）。旧
+    实现靠 `FILENAME !~ /tcp/` 区分协议，晦涩且依赖文件命名，谁传 udp 进来
+    会因 st 列语义不同而静默返回「没在监听」。现把协议写死为 TCP，参数只留
+    端口，7 处调用点同步更新。注意：mihomo 用 bind-address "*" 绑在 IPv6
+    双栈上，四个端口只出现在 /proc/net/tcp6，/proc/net/tcp 里查不到 ——
+    所以同时读 tcp 与 tcp6 是必需的，不能简化成一个文件。
+  * 清理死代码：api_sub_use / api_yaml_use 里的 active_name 赋值无效
+    （write_settings 不持久化它，每次 load_settings + resolve_active 都会
+    从 subs / yamls 文件重读）；sub_use 里配套的 name 解析也一并删掉，省
+    一个 fork。ASP 里三条孤儿 CSS（.sub-line / .sub-updated）同步移除。
+  * 修复订阅「节点数」恒显示 0：mihomo v1.19.x 的 provider 响应里每个节点对象
+    带 "alive" 字段（节点名用 "name" 而非旧版的 "id"），旧代码数 '"id":' 永远
+    匹配不到。现改数 '"alive":'，并顺带把兼容型 provider 的零时间
+    0001-01-01T00:00:00Z 当作「未知」处理，不再回显给前端。
+  * 修复订阅切换后最多 24 小时仍用旧节点：所有订阅共用 providers/sub.yaml，
+    mihomo 按文件 mtime 判断新鲜度（interval 86400s），切换订阅后旧缓存被当作
+    仍然有效。现按订阅 id 隔离（providers/sub-<id>.yaml），启动时清理非当前
+    订阅的缓存与旧版共用的 sub.yaml，删除订阅时连带清缓存。
+  * YAML 编辑保存后内核重启失败时回滚到编辑前版本并尝试恢复内核（此前只
+    回滚预检失败，重启失败会把坏配置留在 active 上且代理停摆），与自定义
+    分流名单保存的回滚策略对齐。
+  * 尝试过 UDP 透明代理（TPROXY + 策略路由表 158）：本机内核 2.6.36 的
+    IP_TRANSPARENT 仅在内置编译时可用，模块形态下 mihomo 无法建透明 UDP
+    socket，已放弃并完整移除相关代码，维持「仅代理 TCP」。
+
 0.1.7 (2026-12-03)
   * 新增「自定义分流名单」编辑入口（配置管理页）：不走代理 / 强制走代理两个名单，
     每行一个域名 / IP / CIDR 或 Clash 规则表达式，# 开头为注释。直连名单优先，

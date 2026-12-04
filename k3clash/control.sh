@@ -97,11 +97,14 @@ bad_chars() {
 }
 
 # 生成一个未占用的数字 id（秒级时间戳，冲突则递增）
+# 用 grep -q 判断占用：命中返回 0（真，继续递增），未命中/文件缺失返回非零
+# （假，停止）。此前用 `awk ... END{exit !found}`，未命中时返回 1，配合 while
+# 的 `||` 会把「空闲」误判成「占用」，同一秒内连续导入会拿到相同 id 覆盖配置。
 next_id() {
     local id
     id=$(date +%s)
     while [ -e "$data/yamls/$id.yaml" ] ||
-        awk -F '\t' -v x="$id" '$1==x{found=1} END{exit !found}' "$data/subs" 2>/dev/null; do
+        grep -qE "^$id[[:space:]]" "$data/subs" 2>/dev/null; do
         id=$((id + 1))
     done
     printf '%s' "$id"
@@ -196,20 +199,23 @@ xray_running() {
     return 1
 }
 
-# /proc/net/tcp 十六进制端口探测（避免 netstat）
-has_listener() {
+# /proc/net/tcp 十六进制端口探测（避免 netstat）。只查 TCP LISTEN（st=0A）：
+# 放弃 UDP TPROXY 后已没有 UDP 探测的调用者，旧代码靠 `FILENAME !~ /tcp/`
+# 区分协议——既晦涩又依赖文件命名，且谁要是传 udp 进来会因为 st 列语义不同
+# 而静默返回「没在监听」。这里把协议写死成 TCP，参数只留端口。
+has_listener() { # $1=端口
     local hex
-    hex=$(printf '%04X' "${2:-$mixed_port}")
-    awk -v port=":$hex" '$2 ~ port "$" && (FILENAME !~ /tcp/ || $4 == "0A") {found=1}
-        END {exit !found}' "/proc/net/$1" "/proc/net/${1}6" 2>/dev/null
+    hex=$(printf '%04X' "${1:-$mixed_port}")
+    awk -v port=":$hex" '$2 ~ port "$" && $4 == "0A" {found=1}
+        END {exit !found}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
 }
 
 ports_free() {
-    has_listener tcp "$mixed_port" && return 1
-    has_listener tcp "$controller_port" && return 1
-    has_listener tcp "$dns_port" && return 1
+    has_listener "$mixed_port" && return 1
+    has_listener "$controller_port" && return 1
+    has_listener "$dns_port" && return 1
     if [ "$(effective_mode)" = gateway ]; then
-        has_listener tcp "$redir_port" && return 1
+        has_listener "$redir_port" && return 1
     fi
     return 0
 }
@@ -226,14 +232,27 @@ strip_awk='
         skip = 0
     }
     if ($0 ~ /^(mixed-port|port|socks-port|redir-port|tproxy-port|allow-lan|bind-address|mode|log-level|ipv6|external-controller|external-ui|external-ui-name|external-ui-url|secret):/) next
+    # geodata-mode/geoip-format/geodata-path 由插件统一托管：用户 YAML 里的
+    # geodata-path 可能指向不存在的目录，geoip-format 也可能写成 dat/mmdb，
+    # 组合起来会让 mihomo 找错文件甚至联网下载超时。剥掉后统一在
+    # write_managed 里声明 geodata-mode: true + 插件数据目录。
+    if ($0 ~ /^(geodata-mode|geoip-format|geodata-path):/) next
     if ($0 ~ /^(dns|tun|profile):/) { skip = 1; next }
     print
 }'
 
 write_managed() { # $1=effective_mode
     local eff=$1 geo=0
-    [ -f "$data/geoip.metadb" ] && geo=1
+    # 判断依据必须是 GeoIP.dat：GEOIP 规则走 geodata 模式，只认这个文件。
+    # 旧代码看的是 geoip.metadb（其实是 geosite 数据，已废弃），一旦该文件被
+    # 清理，这里会误判成「没有库」而漏掉 GEOIP,CN 规则，国内流量全走代理。
+    [ -f "$data/GeoIP.dat" ] && geo=1
     printf '\n# ==== 以下参数由插件托管（端口 / 外部控制 / DNS） ====\n'
+    # GEOIP 规则只认 geodata 模式下的 GeoIP.dat：实测 geoip-format: metadb
+    # 那个 408KB 文件里是 geosite 数据，规则 size=0、静默不匹配；缺 GeoIP.dat
+    # 时 mihomo 还会联网下载并超时。统一声明 geodata 模式，路径指向插件数据目录。
+    printf 'geodata-mode: true\n'
+    printf 'geodata-path: /koolshare/k3clash/data\n'
     printf 'mixed-port: %s\n' "$mixed_port"
     printf 'allow-lan: true\n'
     printf 'bind-address: "*"\n'
@@ -318,7 +337,11 @@ write_managed() { # $1=effective_mode
             printf '    type: http\n'
             printf '    url: "%s"\n' "$active_url"
             printf '    interval: 86400\n'
-            printf '    path: providers/sub.yaml\n'
+            # 缓存文件必须按订阅 id 隔离：共用一个 sub.yaml 时，切换订阅后
+            # mihomo 看文件 mtime 还在 interval（86400s）内就不重新拉取，
+            # 会拿着上一个订阅的节点继续跑最多一整天。
+            printf '    path: providers/sub-%s.yaml\n' \
+                "$(printf '%s' "$active_id" | tr -cd '0-9A-Za-z')"
             printf '    health-check:\n'
             printf '      enable: true\n'
             printf '      url: http://www.gstatic.com/generate_204\n'
@@ -462,8 +485,16 @@ inject_custom_rules() {
     printf '%s\n' "$rules" > "$tmp_rules" 2>/dev/null || return 1
     awk -v f="$tmp_rules" '
         BEGIN { while ((getline l < f) > 0) ins = ins l "\n" }
+        !done && $0 ~ /^rules:[[:space:]]*(\[\][[:space:]]*)?(#.*)?$/ {
+            # 兼容 `rules: []` / `rules: # 注释`：原样保留会在 END 里再补一个
+            # rules:，YAML 出现重复键，mihomo 直接拒绝启动。这里统一改写成
+            # 标准的块式 rules:，空数组成员的语义本来就等价于「暂时没有规则」。
+            print "rules:"
+            printf "%s", ins
+            done = 1
+            next
+        }
         { print }
-        !done && $0 ~ /^rules:[[:space:]]*(#.*)?$/ { printf "%s", ins; done=1 }
         END { if (!done) { print "rules:"; printf "%s", ins } }
     ' "$cfg" > "$tmp_cfg" 2>/dev/null || {
         rm -f "$tmp_rules" "$tmp_cfg"
@@ -601,11 +632,23 @@ fw_add() {
 }
 
 fw_del() {
-    local lan
-    [ -f "$run/firewall" ] || return 0
-    read -r lan < "$run/firewall" 2>/dev/null || lan=
+    local lan rule
+    # 不能因为 $run/firewall 丢了就直接返回：tmpfs 被清（手动删除、空间告急、
+    # 安装器清 /tmp）后链还挂在 PREROUTING 上，内核一停，全 LAN 的 TCP 会被
+    # REDIRECT 到没人监听的 redir_port，表现就是「插件关了但全网断网」。
+    lan=
+    [ -f "$run/firewall" ] && { read -r lan < "$run/firewall" 2>/dev/null; }
+    [ -n "$lan" ] || lan=$(fw_lan)
+    case "$lan" in ''|*[!a-zA-Z0-9_.-]*) lan= ;; esac
     if [ -n "$lan" ]; then
         while iptables -t nat -D PREROUTING -i "$lan" -j "$fw_chain" 2>/dev/null; do :; done
+    fi
+    # 兜底：按链名把所有指向本链的跳转全删掉（接口名变了也清得掉）
+    if iptables -t nat -S PREROUTING 2>/dev/null | grep -qF -- "-j $fw_chain"; then
+        iptables -t nat -S PREROUTING 2>/dev/null | grep -F -- "-j $fw_chain" |
+            while IFS= read -r rule; do
+                iptables -t nat -D ${rule#-A } 2>/dev/null
+            done
     fi
     while iptables -t nat -D PREROUTING -j "$fw_chain" 2>/dev/null; do :; done
     iptables -t nat -F "$fw_chain" 2>/dev/null
@@ -717,7 +760,24 @@ start_runtime_locked() {
         write_settings
     fi
     mkdir -p "$run" "$data/providers"
-    ports_free || { fail port; return 1; }
+    # 订阅缓存已按 id 隔离（providers/sub-<id>.yaml）：启动时清掉非当前订阅的
+    # 缓存与旧版共用的 sub.yaml，防止 JFFS 被废弃缓存吃掉。正在使用的绝不删，
+    # 否则每次启动都强制重新拉订阅。
+    for f in "$data/providers"/sub*.yaml; do
+        [ -f "$f" ] || continue
+        if [ "$active_type" = sub ] &&
+            [ "$f" = "$data/providers/sub-$(printf '%s' "$active_id" | tr -cd '0-9A-Za-z').yaml" ]; then
+            continue
+        fi
+        rm -f "$f"
+    done
+    if ! ports_free; then
+        # 端口被占但 running() 为假：多半是上次异常退出留下的孤儿内核
+        # （pid 文件随 /tmp 丢失，进程还占着 7890/9090/1053）。kill_orphans
+        # 按 argv[0] 精确匹配二进制，只清理本插件的内核，不会误杀别的进程。
+        kill_orphans
+        ports_free || { fail port; return 1; }
+    fi
     gen_config || { fail storage; return 1; }
     test_out=$("$core" -t -d "$data" -f "$cfg" 2>&1) || {
         fail config
@@ -731,13 +791,13 @@ start_runtime_locked() {
     attempt=0
     while [ "$attempt" -lt 15 ]; do
         kill -0 "$pid" 2>/dev/null || break
-        has_listener tcp "$controller_port" && has_listener tcp "$mixed_port" && break
+        has_listener "$controller_port" && has_listener "$mixed_port" && break
         attempt=$((attempt + 1))
         sleep 1
     done
     if ! kill -0 "$pid" 2>/dev/null ||
-        ! has_listener tcp "$controller_port" ||
-        ! has_listener tcp "$mixed_port"; then
+        ! has_listener "$controller_port" ||
+        ! has_listener "$mixed_port"; then
         log_plugin 错误 "内核进程异常退出，最后输出："
         tail -n 5 "$service_log" >> "$plugin_log" 2>/dev/null
         stop_runtime
@@ -769,15 +829,22 @@ api_call() { # $1=method $2=path
         "http://127.0.0.1:$controller_port$2" 2>/dev/null
 }
 
+# 只给 api_sub_update 用（前端读它返回的 data.nodes 做「订阅已更新：N 个节点」
+# 的反馈）。status 不再调它：那边填的字段没有任何消费者，白付一次 HTTP。
 provider_meta() {
     sub_nodes=0
     sub_updated=
     local resp
     resp=$(api_call GET /providers/proxies/sub)
     [ -n "$resp" ] || return 1
-    # 每个节点对象都有唯一的 "id" 字段（顶层 provider 对象没有）
-    sub_nodes=$(printf '%s' "$resp" | grep -o '"id":' | wc -l)
+    # 节点数：mihomo v1.19.x 的 provider 响应里每个节点对象带一个 "alive" 字段，
+    # 顶层 provider 对象没有。旧代码数 "id":，但该版本节点字段叫 "name" 不是
+    # "id"，导致 sub_nodes 恒为 0，「订阅已更新：0 个节点」的反馈是错的。
+    sub_nodes=$(printf '%s' "$resp" | grep -o '"alive":' | wc -l)
     sub_updated=$(printf '%s' "$resp" | sed -n 's/.*"updatedAt":"\([^"]*\)".*/\1/p')
+    # 本地/兼容型 provider 没有真实拉取时间，updatedAt 是 Go 零值
+    # 0001-01-01T00:00:00Z，直接当「未知」处理，别把这个零时间塞给前端。
+    case "$sub_updated" in ''|0001-01-01T00:00:00Z) sub_updated= ;; esac
     return 0
 }
 
@@ -806,9 +873,11 @@ api_status() {
     running && run_state=1
     eff=$(runtime_mode)
     err=$(cat "$run/error" 2>/dev/null)
-    sub_nodes=0
-    sub_updated=
-    [ "$run_state" = 1 ] && [ "$active_type" = sub ] && provider_meta
+    # 这里不再调 provider_meta：它要向内核发一次 HTTP（最长 5s 超时）外加几个
+    # fork，只为填 sub.nodes / sub.updated，而前端全仓库零引用这两个字段
+    # （ASP 里 .sub-line / .sub-updated 只剩 CSS，DOM 元素早已不在）。
+    # 页面开着时 status 每 30 秒轮询一次，白白付出这部分开销。节点数仍由
+    # sub-update 按需返回（前端那里才真的读 data.nodes）。
     subs_json=$(awk -F '\t' '{printf "%s{\"id\":\"%s\",\"name\":\"%s\",\"url\":\"%s\"}", (n++?",":""), $1, $2, $3}' "$data/subs" 2>/dev/null)
     yamls_json=
     for f in "$data"/yamls/*.yaml; do
@@ -826,13 +895,12 @@ api_status() {
     chn_entries=0
     [ -s "$chn_list" ] && chn_entries=$(wc -l < "$chn_list" 2>/dev/null | tr -d ' ')
     case "$chn_entries" in ''|*[!0-9]*) chn_entries=0 ;; esac
-    printf '{"ok":true,"enabled":%s,"running":%s,"error":"%s","mode":"%s","effective":"%s","router_mode":"%s","router_sw":"%s","plugin":"%s","core":"%s","secret":"%s","lan_ip":"%s","last_log":"%s","active":{"type":"%s","id":"%s","name":"%s"},"subs":[%s],"yamls":[%s],"sub":{"url":"%s","url_set":%s,"nodes":%s,"updated":"%s"},"fw":%s,"bypass_chn":%s,"chn_entries":%s,"ports":{"mixed":%s,"redir":%s,"controller":%s,"dns":%s}}' \
+    printf '{"ok":true,"enabled":%s,"running":%s,"error":"%s","mode":"%s","effective":"%s","router_mode":"%s","router_sw":"%s","plugin":"%s","core":"%s","secret":"%s","lan_ip":"%s","last_log":"%s","active":{"type":"%s","id":"%s","name":"%s"},"subs":[%s],"yamls":[%s],"fw":%s,"bypass_chn":%s,"chn_entries":%s,"ports":{"mixed":%s,"redir":%s,"controller":%s,"dns":%s}}' \
         "$(jbool "$enabled")" "$(jbool "$run_state")" "$(jstr "${err:-}")" "$proxy_mode" "$eff" \
         "$(router_mode)" "$(nvram get sw_mode 2>/dev/null)" "$(jstr "$plugin_version")" \
         "$(jstr "$core_version")" "$(jstr "$secret")" "$(jstr "$lan_ip")" "$(jstr "$last_log")" \
         "$active_type" "$(jstr "$active_id")" "$(jstr "$active_name")" \
         "$subs_json" "$yamls_json" \
-        "$(jstr "$active_url")" "$(jbool "${active_url:+1}")" "$sub_nodes" "$(jstr "$sub_updated")" \
         "$(fw_present && printf true || printf false)" \
         "$(jbool "$bypass_chn")" "$chn_entries" \
         "$mixed_port" "$redir_port" "$controller_port" "$dns_port"
@@ -931,6 +999,8 @@ api_sub_del() {
     awk -F '\t' -v id="$id" '$1 != id' "$data/subs" > "$data/subs.new" 2>/dev/null &&
         mv -f "$data/subs.new" "$data/subs" 2>/dev/null ||
         { printf '{"ok":false,"error":"storage"}'; return 1; }
+    # 该订阅的节点缓存一起清掉，别在 JFFS 上留孤儿文件
+    rm -f "$data/providers/sub-$id.yaml" 2>/dev/null
     if [ "$active_type" = sub ] && [ "$active_id" = "$id" ]; then
         active_type=
         active_id=
@@ -945,13 +1015,12 @@ api_sub_use() {
     local id=$1
     case "$id" in ''|*[!0-9A-Za-z]*) printf '{"ok":false,"error":"invalid"}'; return 1 ;; esac
     load_settings
-    local name
-    name=$(awk -F '\t' -v id="$id" '$1==id{print $2; exit}' "$data/subs" 2>/dev/null)
     awk -F '\t' -v id="$id" '$1==id{found=1} END{exit !found}' "$data/subs" 2>/dev/null ||
         { printf '{"ok":false,"error":"notfound"}'; return 1; }
+    # 不必在这里解析名称：write_settings 并不持久化 active_name，
+    # 每次 load_settings + resolve_active 都会从 subs / yamls 文件重新读出来。
     active_type=sub
     active_id=$id
-    active_name=$name
     write_settings || { printf '{"ok":false,"error":"storage"}'; return 1; }
     restart_if_running || return 1
     printf '{"ok":true}'
@@ -1103,14 +1172,22 @@ api_yaml_edit() { # $1=id $2=上传令牌 $3=大小：编辑保存，预检失�
         printf '{"ok":false,"error":"yaml","reason":"%s"}' "$(jstr "$reason")"
         return 1
     fi
-    rm -f "$backup"
-    # 编辑的就是当前使用的配置才需要重启生效；原来没有任何配置则自动启用
+    # 编辑的就是当前使用的配置才需要重启生效；原来没有任何配置则自动启用。
+    # 预检通过但重启失败也回滚（与 rules-save 同策略）：宁可保留旧 YAML，
+    # 也不能让代理停着、还把坏配置留在 active 上。
     if [ "$old_type" = yaml ] && [ "$old_id" = "$id" ]; then
-        restart_if_running || return 1
+        if ! restart_if_running; then
+            mv -f "$backup" "$data/yamls/$id.yaml" 2>/dev/null
+            gen_config >/dev/null 2>&1 || :
+            start_runtime >/dev/null 2>&1 || :
+            log_plugin 错误 "YAML 应用失败，已回滚并尝试恢复内核"
+            printf '{"ok":false,"error":"restart"}'; return 1
+        fi
     elif [ -z "$old_type" ]; then
         write_settings || { printf '{"ok":false,"error":"storage"}'; return 1; }
         restart_if_running || return 1
     fi
+    rm -f "$backup"
     log_plugin 信息 "YAML 编辑保存成功（$name，$size 字节）"
     printf '{"ok":true}'
 }
@@ -1139,9 +1216,9 @@ api_yaml_use() {
     case "$id" in ''|*[!0-9]*) printf '{"ok":false,"error":"invalid"}'; return 1 ;; esac
     load_settings
     [ -f "$data/yamls/$id.yaml" ] || { printf '{"ok":false,"error":"notfound"}'; return 1; }
+    # 同 api_sub_use：active_name 不持久化，resolve_active 每次重读 .name 文件。
     active_type=yaml
     active_id=$id
-    active_name=$(cat "$data/yamls/$id.name" 2>/dev/null)
     write_settings || { printf '{"ok":false,"error":"storage"}'; return 1; }
     restart_if_running || return 1
     printf '{"ok":true}'
