@@ -28,8 +28,8 @@ ver=$(cat "$BASE/k3clash/version" 2>/dev/null)
 log "开始安装 K3 Clash ${ver:-未知版本}"
 
 # ---------- 包完整性 ----------
-for f in k3clash/mihomo k3clash/control.sh k3clash/hook.sh k3clash/version \
-         k3clash/data/GeoIP.dat k3clash/data/GeoSite.dat \
+for f in k3clash/mihomo k3clash/control.sh k3clash/geo-update.sh k3clash/hook.sh \
+         k3clash/version k3clash/data/GeoIP.dat k3clash/data/GeoSite.dat \
          webs/Module_k3clash.asp res/k3clash-ui.js; do
     [ -f "$BASE/$f" ] || fail_install "安装包不完整，缺少 $f（压缩包可能未完整解压）"
 done
@@ -81,6 +81,7 @@ put_atomic() {
 # ---------- 内核与脚本 ----------
 put_atomic "$BASE/k3clash/mihomo" /koolshare/k3clash/mihomo
 put "$BASE/k3clash/control.sh" /koolshare/k3clash/control.sh
+put "$BASE/k3clash/geo-update.sh" /koolshare/k3clash/geo-update.sh
 put "$BASE/k3clash/hook.sh" /koolshare/k3clash/hook.sh
 put "$BASE/k3clash/version" /koolshare/k3clash/version
 
@@ -144,7 +145,8 @@ done
 # ---------- 开机钩子与权限 ----------
 put "$BASE/k3clash/hook.sh" /koolshare/init.d/V98k3clash.sh
 chmod 755 /koolshare/init.d/V98k3clash.sh /koolshare/k3clash/control.sh \
-    /koolshare/k3clash/hook.sh /koolshare/k3clash/mihomo \
+    /koolshare/k3clash/geo-update.sh /koolshare/k3clash/hook.sh \
+    /koolshare/k3clash/mihomo \
     /koolshare/scripts/k3clash*.sh /koolshare/scripts/uninstall_k3clash.sh 2>/dev/null || true
 chmod +x /jffs/scripts/* 2>/dev/null || true
 chmod 644 /koolshare/webs/Module_k3clash.asp /koolshare/res/k3clash-ui.js 2>/dev/null || true

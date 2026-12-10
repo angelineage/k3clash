@@ -18,13 +18,14 @@
         provider: "订阅拉取失败，请检查地址与路由器连通性。",
         yaml: "YAML 无效：内核无法解析该配置（保留原配置不变）。",
         rules: "自定义名单格式有误或内核预检失败（保留原名单不变）。",
-        upload: "上传失败，请检查网络连接后重试。"
+        upload: "上传失败，请检查网络连接后重试。",
+        busy: "规则库正在后台更新中，请稍候。"
     };
 
     // 这些动作可能触发内核重启，给足超时
     const SLOW_ACTIONS = ["toggle", "sub-update", "sub-add", "sub-del", "sub-use",
         "yaml-import", "yaml-edit", "yaml-del", "yaml-use", "save-mode", "save-secret",
-        "save-bypass", "rules-save"];
+        "save-bypass", "save-dns-split", "rules-save"];
 
     const element = id => document.getElementById(id);
 
@@ -137,7 +138,21 @@
         const host = status.lan_ip || window.location.hostname;
         element("endpoint-mixed").textContent = host + ":" + status.ports.mixed;
         element("endpoint-controller").textContent = host + ":" + status.ports.controller;
-        element("endpoint-geo").textContent = "GEOIP CN（内置）";
+        const geo = status.geo || {};
+        const geoNode = element("endpoint-geo");
+        if (geoNode) {
+            const gdate = geo.date || "—";
+            const gip = Number(geo.geoip || 0);
+            const gsite = Number(geo.geosite || 0);
+            const busy = geo.busy === true;
+            geoNode.textContent = busy
+                ? "检查更新中…"
+                : (gdate + (gip || gsite ? " · IP " + gip + " / 域 " + gsite : ""));
+            geoNode.title = busy
+                ? "规则库正在后台更新，请稍候"
+                : "点击检查更新（当前版本 " + gdate + "）";
+            geoNode.dataset.busy = busy ? "1" : "0";
+        }
 
         const isRouter = status.router_mode === "gateway";
         for (const btn of element("proxy-mode").querySelectorAll(".seg-btn")) {
@@ -183,6 +198,15 @@
         element("bypass-chn-info").textContent = status.bypass_chn === true
             ? ("已开启 · 网段列表 " + (status.chn_entries || 0) + " 条")
             : "关闭";
+
+        const dnsSplitNode = element("dns-split");
+        if (dnsSplitNode) {
+            dnsSplitNode.disabled = false;
+            dnsSplitNode.checked = status.dns_split === true;
+            element("dns-split-info").textContent = status.dns_split === true
+                ? "已开启 · 国内走上游DNS / 国外走 Google+CF DoH"
+                : "关闭 · 阿里 DoH";
+        }
 
         const panelUrl = "http://" + window.location.hostname + ":" + status.ports.controller + "/ui/";
         const panelLink = element("zashboard-url");
@@ -815,6 +839,31 @@
         element("sub-form-close").addEventListener("click", () => { element("sub-form").hidden = true; });
         element("yaml-form-close").addEventListener("click", () => { element("yaml-form").hidden = true; });
 
+        // 规则数据库：点击检查更新（后台异步，不阻塞）
+        const geoNode = element("endpoint-geo");
+        if (geoNode) {
+            const geoUpdate = async () => {
+                if (geoNode.dataset.busy === "1") {
+                    feedback("规则库正在更新中，请稍候。");
+                    return;
+                }
+                busy("正在检查规则库更新…");
+                try {
+                    const data = await rpc("geo-update");
+                    feedback("已在后台检查规则库更新，请稍后查看日志与版本日期。");
+                    await refresh();
+                } catch (error) {
+                    feedback("检查失败：" + error.message, true);
+                    await refresh();
+                }
+            };
+            geoNode.setAttribute("role", "button");
+            geoNode.addEventListener("click", () => { void geoUpdate(); });
+            geoNode.addEventListener("keydown", event => {
+                if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void geoUpdate(); }
+            });
+        }
+
         // 大陆直连绕过内核
         element("bypass-chn").addEventListener("change", async event => {
             const want = event.target.checked ? "1" : "0";
@@ -830,6 +879,24 @@
                 await refresh();
             }
         });
+
+        // DNS 智能分流（国内上游 DNS / 国外 Google+CF DoH）
+        if (element("dns-split")) {
+            element("dns-split").addEventListener("change", async event => {
+                const want = event.target.checked ? "1" : "0";
+                event.target.disabled = true;
+                busy(want === "1" ? "开启 DNS 智能分流…" : "关闭 DNS 智能分流…");
+                try {
+                    await rpc("save-dns-split", want);
+                    await refresh();
+                    await loadLog();
+                    feedback(want === "1" ? "DNS 智能分流已开启，内核已重启。" : "DNS 智能分流已关闭，恢复阿里 DoH。");
+                } catch (error) {
+                    feedback(error.message, true);
+                    await refresh();
+                }
+            });
+        }
 
         // 自定义分流名单
         for (const id of ["custom-direct", "custom-proxy"]) {

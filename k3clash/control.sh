@@ -23,6 +23,10 @@ rules_proxy=$data/rules-proxy
 chn_list=$data/china_ip_list.txt
 chn_time=$data/china_ip_list.time
 chn_set=k3clash_chn
+# 规则数据库版本记录（由独立脚本 geo-update.sh 维护）
+geo_ver=$data/geo-version
+geo_check=$data/geo-lastcheck
+geo_script=$root/geo-update.sh
 
 mixed_port=7890
 redir_port=7892
@@ -48,6 +52,8 @@ load_settings() {
     enabled=0
     proxy_mode=auto
     bypass_chn=0
+    # DNS 分流：0=插件托管（阿里 DoH），1=国内用上游网关 DNS / 国外用 Google+CF DoH 经代理
+    dns_split=0
     sub_name=
     sub_url=
     secret=
@@ -60,6 +66,7 @@ load_settings() {
     case "$proxy_mode" in auto|socks|gateway) ;; *) proxy_mode=auto ;; esac
     [ "$enabled" = 1 ] || enabled=0
     case "$bypass_chn" in 1) ;; *) bypass_chn=0 ;; esac
+    case "$dns_split" in 1) ;; *) dns_split=0 ;; esac
     case "$log_level" in info|warning|error|silent) ;; *) log_level=warning ;; esac
     case "$active_type" in sub|yaml) ;; *) active_type=; active_id= ;; esac
     # 老版本迁移：单个订阅字段收进订阅列表并设为当前配置
@@ -80,6 +87,7 @@ write_settings() {
     printf "enabled=%s\n" "$enabled" > "$data/settings.new" &&
         printf "proxy_mode=%s\n" "$proxy_mode" >> "$data/settings.new" &&
         printf "bypass_chn=%s\n" "$bypass_chn" >> "$data/settings.new" &&
+        printf "dns_split=%s\n" "$dns_split" >> "$data/settings.new" &&
         printf "sub_name='%s'\n" "$sub_name" >> "$data/settings.new" &&
         printf "sub_url='%s'\n" "$sub_url" >> "$data/settings.new" &&
         printf "secret='%s'\n" "$secret" >> "$data/settings.new" &&
@@ -316,12 +324,58 @@ write_managed() { # $1=effective_mode
     printf '  default-nameserver:\n'
     printf '    - 223.5.5.5\n'
     printf '    - 119.29.29.29\n'
-    # 两个端点都在 223.0.0.0/8，实测 TLS 直连可通（~50ms）。此前用的
-    # 120.53.53.53 在上层（光猫 / 上层代理）被接管，返回 502，等于一半查询
-    # 打空，重启后前十秒还会因 TLS 未就绪拖出解析失败。
-    printf '  nameserver:\n'
-    printf '    - https://223.5.5.5/dns-query\n'
-    printf '    - https://223.6.6.6/dns-query\n'
+    # DNS 分流（dns_split=1）：国内域名用上游网关下发的 DNS，国外域名用
+    # Google/Cloudflare DoH 经代理出口。直连不通 Google/CF（实测两端点均超时），
+    # 所以国外 DoH 必须带 #代理组名 走已有代理，否则解析必然失败。
+    if [ "$dns_split" = 1 ]; then
+        # 上游网关 DNS：优先取 WAN 口下发的（wan0_dns），回退 wan_dns、resolv.conf。
+        # 注意不能用第二台 192.18.1.13 / 公网 218.2.135.1 解析内网域名：
+        # 实测只有第一台 192.18.1.11 返回内网地址，其余返回公网错 IP。
+        local upstream_dns primary_dns
+        upstream_dns=$(nvram get wan0_dns 2>/dev/null | awk '{print $1}')
+        [ -n "$upstream_dns" ] || upstream_dns=$(nvram get wan_dns 2>/dev/null | awk '{print $1}')
+        [ -n "$upstream_dns" ] || upstream_dns=$(awk '/^nameserver/{print $2;exit}' /etc/resolv.conf 2>/dev/null)
+        case "$upstream_dns" in *[!0-9.]*) upstream_dns=192.18.1.11 ;; esac
+        [ -n "$upstream_dns" ] || upstream_dns=192.18.1.11
+        primary_dns=$upstream_dns
+
+        printf '  nameserver-policy:\n'
+        # 国内域名 → 上游 DNS（明文 UDP；内网 DNS 直连可达，不经过本机劫持）
+        printf '    "geosite:cn,private": "%s"\n' "$primary_dns"
+        # 直连名单里的域名强制走上游内网 DNS，覆盖 geosite:cn 的优先级；
+        # 这里用 string 值（单值），写入的是上面挑出的第一台内网 DNS。
+        local dline darg dkey
+        [ -f "$rules_direct" ] && while IFS= read -r dline || [ -n "$dline" ]; do
+            dline=$(rules_clean_line "$dline")
+            case "$dline" in ''|'#'*) continue ;; esac
+            case "$dline" in
+                *,*)
+                    dkey=${dline%%,*}; darg=${dline#*,}; darg=${darg%%,*}
+                    case "$dkey" in DOMAIN|DOMAIN-SUFFIX) printf '    "+.%s": "%s"\n' "$darg" "$primary_dns" ;; esac
+                    ;;
+                *)
+                    printf '%s' "$dline" | grep -qE '^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$' && continue
+                    printf '%s' "$dline" | grep -qE '^[0-9A-Fa-f:]+(/[0-9]+)?$' && continue
+                    case "$dline" in '*.'*) dline=${dline#*.} ;; esac
+                    printf '    "+.%s": "%s"\n' "$dline" "$primary_dns"
+                    ;;
+            esac
+        done < "$rules_direct"
+
+        # 国外域名 → Google/Cloudflare DoH，经代理组出口（#代理组名 语法）
+        local proxy_group
+        proxy_group=$(proxy_policy_name)
+        printf '  nameserver:\n'
+        printf "    - 'https://8.8.8.8/dns-query#%s'\n" "$proxy_group"
+        printf "    - 'https://1.1.1.1/dns-query#%s'\n" "$proxy_group"
+    else
+        # 默认：两个端点都在 223.0.0.0/8，实测 TLS 直连可通（~50ms）。此前用的
+        # 120.53.53.53 在上层（光猫 / 上层代理）被接管，返回 502，等于一半查询
+        # 打空，重启后前十秒还会因 TLS 未就绪拖出解析失败。
+        printf '  nameserver:\n'
+        printf '    - https://223.5.5.5/dns-query\n'
+        printf '    - https://223.6.6.6/dns-query\n'
+    fi
     # 节点域名解析单独走一条：必须在「本机直连」阶段完成，不能经代理，
     # 否则就是先有代理还是先有节点地址的循环。这条必须用 DoH 而不是明文
     # UDP 53 —— 上层网关自己跑着 fake-ip 分流，UDP 查询会被它劫持并回一个
@@ -895,14 +949,26 @@ api_status() {
     chn_entries=0
     [ -s "$chn_list" ] && chn_entries=$(wc -l < "$chn_list" 2>/dev/null | tr -d ' ')
     case "$chn_entries" in ''|*[!0-9]*) chn_entries=0 ;; esac
-    printf '{"ok":true,"enabled":%s,"running":%s,"error":"%s","mode":"%s","effective":"%s","router_mode":"%s","router_sw":"%s","plugin":"%s","core":"%s","secret":"%s","lan_ip":"%s","last_log":"%s","active":{"type":"%s","id":"%s","name":"%s"},"subs":[%s],"yamls":[%s],"fw":%s,"bypass_chn":%s,"chn_entries":%s,"ports":{"mixed":%s,"redir":%s,"controller":%s,"dns":%s}}' \
+    # 规则库版本（由 geo-update.sh 维护）：date|geoip条数|geosite条数
+    local gv gdate gip gsite gcheck gbusy
+    gv=$(cat "$geo_ver" 2>/dev/null)
+    gdate=${gv%%|*}; gip=${gv#*|}; gip=${gip%%|*}; gsite=${gv##*|}
+    case "$gdate" in ''|*[0-9]*) ;; *) gdate= ;; esac
+    [ -n "$gdate" ] || gdate=$(date -r "$data/GeoSite.dat" +%Y-%m-%d 2>/dev/null || echo "-")
+    case "$gip" in ''|*[!0-9]*) gip=0 ;; esac
+    case "$gsite" in ''|*[!0-9]*) gsite=0 ;; esac
+    gcheck=$(cat "$geo_check" 2>/dev/null)
+    case "$gcheck" in ''|*[!0-9]*) gcheck=0 ;; esac
+    [ -f "$run/geo-update.lock" ] && gbusy=true || gbusy=false
+    printf '{"ok":true,"enabled":%s,"running":%s,"error":"%s","mode":"%s","effective":"%s","router_mode":"%s","router_sw":"%s","plugin":"%s","core":"%s","secret":"%s","lan_ip":"%s","last_log":"%s","active":{"type":"%s","id":"%s","name":"%s"},"subs":[%s],"yamls":[%s],"fw":%s,"bypass_chn":%s,"chn_entries":%s,"dns_split":%s,"geo":{"date":"%s","geoip":%s,"geosite":%s,"checked":%s,"busy":%s},"ports":{"mixed":%s,"redir":%s,"controller":%s,"dns":%s}}' \
         "$(jbool "$enabled")" "$(jbool "$run_state")" "$(jstr "${err:-}")" "$proxy_mode" "$eff" \
         "$(router_mode)" "$(nvram get sw_mode 2>/dev/null)" "$(jstr "$plugin_version")" \
         "$(jstr "$core_version")" "$(jstr "$secret")" "$(jstr "$lan_ip")" "$(jstr "$last_log")" \
         "$active_type" "$(jstr "$active_id")" "$(jstr "$active_name")" \
         "$subs_json" "$yamls_json" \
         "$(fw_present && printf true || printf false)" \
-        "$(jbool "$bypass_chn")" "$chn_entries" \
+        "$(jbool "$bypass_chn")" "$chn_entries" "$(jbool "$dns_split")" \
+        "$(jstr "$gdate")" "$gip" "$gsite" "$gcheck" "$gbusy" \
         "$mixed_port" "$redir_port" "$controller_port" "$dns_port"
 }
 
@@ -964,6 +1030,41 @@ api_save_bypass() {
     log_plugin 信息 "大陆直连绕过内核：$([ "$want" = 1 ] && echo 开启 || echo 关闭)"
     restart_if_running || { printf '{"ok":false,"error":"restart"}'; return 1; }
     printf '{"ok":true}'
+}
+
+api_save_dns_split() {
+    local want=$1 upstream
+    case "$want" in 0|1) ;; *) printf '{"ok":false,"error":"mode"}'; return 1 ;; esac
+    load_settings
+    if [ "$dns_split" = "$want" ]; then
+        printf '{"ok":true}'
+        return 0
+    fi
+    if [ "$want" = 1 ]; then
+        # 上游必须能解析内网域名：取 WAN 下发的首台，为空则用已知的网关地址
+        upstream=$(nvram get wan0_dns 2>/dev/null | awk '{print $1}')
+        case "$upstream" in *[!0-9.]*|'') upstream=$(nvram get wan_dns 2>/dev/null | awk '{print $1}') ;; esac
+        case "$upstream" in *[!0-9.]*|'') upstream=192.18.1.11 ;; esac
+    fi
+    dns_split=$want
+    write_settings || { printf '{"ok":false,"error":"storage"}'; return 1; }
+    log_plugin 信息 "DNS 国内外分流：$([ "$want" = 1 ] && echo 开启 || echo 关闭)（上游 ${upstream:-原配置}）"
+    restart_if_running || { printf '{"ok":false,"error":"restart"}'; return 1; }
+    printf '{"ok":true}'
+}
+
+# 触发规则库检查更新：启动独立脚本（后台），立即返回，不阻塞面板
+api_geo_update() {
+    if [ ! -x "$geo_script" ]; then
+        printf '{"ok":false,"error":"internal"}'
+        return 1
+    fi
+    if [ -f "$run/geo-update.lock" ]; then
+        printf '{"ok":false,"error":"busy"}'
+        return 1
+    fi
+    ( "$geo_script" >/dev/null 2>&1 ) &
+    printf '{"ok":true,"msg":"后台检查已启动"}'
 }
 
 api_sub_add() {
@@ -1498,6 +1599,14 @@ case "$action" in
             if [ "$(runtime_mode)" = gateway ] && ! fw_present; then
                 fw_add || :
             fi
+            # 规则库自动检查：每 7 天由独立脚本后台执行，失败不影响运行
+            if [ -x "$geo_script" ] && [ ! -f "$run/geo-update.lock" ]; then
+                gc=$(cat "$geo_check" 2>/dev/null)
+                case "$gc" in ''|*[!0-9]*) gc=0 ;; esac
+                if [ $(($(date +%s) - gc)) -ge 604800 ]; then
+                    ( "$geo_script" >/dev/null 2>&1 ) &
+                fi
+            fi
         else
             # 开机前 30 秒不拉起（系统服务就绪期），由 delayed-start 定时接管
             up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
@@ -1525,6 +1634,8 @@ case "$action" in
     save-mode) api_save_mode "$1" ;;
     save-secret) api_save_secret "$1" ;;
     save-bypass) api_save_bypass "$1" ;;
+    save-dns-split) api_save_dns_split "$1" ;;
+    geo-update) api_geo_update ;;
     sub-add) api_sub_add "$1" "$2" ;;
     sub-del) api_sub_del "$1" ;;
     sub-use) api_sub_use "$1" ;;

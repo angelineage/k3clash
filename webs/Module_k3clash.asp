@@ -258,7 +258,7 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
     <script src="/popup.js"></script>
     <script src="/js/jquery.js"></script>
     <script src="/form.js"></script>
-    <script defer src="/res/k3clash-ui.js?v=0.1.8"></script>
+    <script defer src="/res/k3clash-ui.js?v=0.1.9"></script>
 </head>
 <body class="k3-page">
 <div id="TopBanner"></div>
@@ -306,7 +306,7 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
         <dl class="endpoint-grid" aria-label="服务端口">
             <div class="endpoint-card"><dt>SOCKS5 / HTTP 混合代理</dt><dd id="endpoint-mixed">—</dd></div>
             <div class="endpoint-card"><dt>外部控制（REST API）</dt><dd id="endpoint-controller">—</dd></div>
-            <div class="endpoint-card"><dt>规则数据库</dt><dd id="endpoint-geo">—</dd></div>
+            <div class="endpoint-card"><dt>规则数据库（点击检查更新）</dt><dd id="endpoint-geo" role="button" tabindex="0" title="点击检查规则库更新">—</dd></div>
         </dl>
     </section>
 
@@ -327,6 +327,11 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
             <span id="bypass-chn-info" class="hint">—</span>
         </div>
         <p class="hint">开启后，目标为中国大陆 IP 的 TCP 连接由内核 NAT 直通、不进 Clash 用户态，降低 CPU 占用；网段列表每 7 天自动更新。注意：强制代理名单对「解析到大陆 IP 的目标」不生效；国外流量与 fake-ip 域名不受影响。</p>
+        <div class="actions bypass-row">
+            <label class="toggle"><input type="checkbox" id="dns-split" role="switch" disabled><span>DNS 智能分流</span></label>
+            <span id="dns-split-info" class="hint">—</span>
+        </div>
+        <p class="hint">开启后：国内域名（含公司内网）走上级网关下发的 DNS，国外域名走 Google / Cloudflare DoH（经代理出口）。适合公司内网域名被公网 DNS 解析错误时使用。关闭则恢复插件托管的阿里 DoH。</p>
         <div id="workmode-guide" class="mode-guide">
             <div id="guide-socks" class="mode-guide-block" hidden>
                 <dl class="mode-endpoint">

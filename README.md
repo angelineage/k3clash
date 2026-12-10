@@ -4,7 +4,7 @@
 内核为自编译 **mihomo（Clash.Meta）v1.19.34**，以梅林软件中心插件形式安装，
 面板地址 `Module_k3clash.asp`。
 
-当前版本 **0.1.8**。
+当前版本 **0.1.9**。
 
 ## 内核说明（bcm4709 专用优化）
 
@@ -26,7 +26,8 @@
 | 外部面板 | 内置 zashboard v3.30（含 3D 地球视图），`http://<K3>:9090/ui/` |
 | 日志 | 增量拉取插件日志 + mihomo 内核日志，分级着色 |
 | 自愈 | 每分钟 cron 巡检拉起内核与防火墙；开机延迟 30 秒启动；启动锁防并发双内核 |
-| GEO 规则 | GeoSite.dat 内置 + geoip-lite.metadb（cn + private，408KB） |
+| DNS 分流 | 可选的「DNS 智能分流」：国内域名用上游网关下发的 DNS（内网域名才解析得对），国外域名走 Google / Cloudflare DoH 并经代理出口 |
+| GEO 规则 | GeoIP.dat + GeoSite.dat 完整版内置，每 7 天自动检查更新（MetaCubeX 官方源，sha256 校验、原子替换），面板显示当前库日期 |
 
 ## 目录结构
 

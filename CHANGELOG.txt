@@ -1,5 +1,34 @@
 K3 Clash 安装包变更记录
 
+0.1.9 (2026-12-10)
+  * 新增「DNS 智能分流」开关（默认关闭）。开启后：
+      - 国内域名（geosite:cn,private 与自定义直连名单）交给上游网关下发的 DNS
+        解析（优先 wan0_dns 第一台，回退 wan_dns / resolv.conf）；
+      - 国外域名走 Google / Cloudflare DoH，并在 DoH 地址后带 #<默认代理组>，
+        经代理出口查询 —— 实测这两个端点直连完全不通（超时或被 reset），
+        不带代理组的国外解析必然失败。
+    解决的是公司内网域名（如 *.jsjy1.com）被公网 DoH 解析成公网错 IP、客户端
+    缓存 600 秒后时通时断的问题：内网域名只有内网 DNS 知道真实地址。实现上用
+    dns.nameserver-policy（优先于 nameserver）按域名分流；proxy-server-nameserver
+    仍固定阿里 DoH 直连，避免「解析节点域名又得先有代理」的死循环。
+  * 新增规则数据库自动检查更新：独立脚本 k3clash/geo-update.sh，由 control.sh
+    每 7 天在 watch 里触发一次，面板「规则库」日期也可点击立即检查。
+      - 数据源 MetaCubeX/meta-rules-dat 的 geoip.dat / geosite.dat，经 mihomo
+        代理出口下载（GitHub 直连极慢且时常超时），sha256 强校验 + 4 次重试；
+      - 下载先落 data/ 同目录的 .dl，校验通过再 mv 原子 rename，断电不会留下
+        半截库文件，也不再占用 /tmp 内存盘；
+      - 失败静默保留旧库，只写日志，不影响正在运行的内核；
+      - 更新成功后写 data/geo-version 并重启内核生效。
+  * 面板：规则库一行不再硬编码「GEOIP CN（内置）」，改显示实际库日期
+    （取 release 的 published_at —— MetaCubeX 的 tag 恒为 latest，解析 tag
+    拿不到日期），点击可手动触发检查，进行中显示「检查中」。
+  * 修复：删掉 geo 更新流程里的 count_records()。新版 mihomo -t 的校验输出已
+    没有 "records: N" 行，该函数恒返回 0|0，却每次更新都白启一个 mihomo -t
+    进程。版本记录简化为 date|0|0，面板在条数为 0 时只显示日期。
+  * 安装包：GeoIP.dat / GeoSite.dat 更新到官方 2026-12-09 版，GeoIP 由 23.8MB
+    降到 16.7MB（JFFS 总共只有 71.8MB，装完仍留 30MB 以上余量）；install.sh
+    随包安装并赋权 geo-update.sh（control.sh 以 -x 判定脚本可用）。
+
 0.1.8 (2026-12-04)
   * 修复插件图标丢失（软件中心卡片显示「图标出走了」）：res/icon-k3clash.png
     在 12-04 的冗余清理中被误删。当时按「ASP/JS 未引用」判定为零引用，但软件
