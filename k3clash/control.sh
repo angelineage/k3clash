@@ -228,6 +228,19 @@ ports_free() {
     return 0
 }
 
+# 端口是不是「这个 pid」在监听：从 /proc/net/tcp{,6} 取 LISTEN 的 socket inode，
+# 再到 /proc/<pid>/fd 里比对。has_listener 只回答「有没有人在听」，并发启动时
+# 抢不到端口的那一个会被它误判成启动成功 —— 抢输的 mihomo 只往日志里写一行
+# "bind: address already in use"，进程自己并不退出，照样占着 70MB+ 内存空转。
+pid_listens() { # $1=pid $2=端口
+    local hex inode
+    hex=$(printf '%04X' "${2:-$mixed_port}")
+    inode=$(awk -v port=":$hex" '$2 ~ port "$" && $4 == "0A" {print $10; exit}' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+    [ -n "$inode" ] || return 1
+    ls -l "/proc/$1/fd" 2>/dev/null | grep -q "socket:\[$inode\]"
+}
+
 # ---------- 配置生成 ----------
 
 # 导入 YAML 时剥离用户配置里的托管键，避免与下面注入的重复键冲突
@@ -782,7 +795,12 @@ stop_runtime() {
 }
 
 start_runtime() {
-    # 串行化：cron 巡检与用户操作并发时只允许一个实例拉起内核（mkdir 原子锁）
+    # 串行化：cron 巡检与用户操作并发时只允许一个实例拉起内核（mkdir 原子锁）。
+    # 必须先建 $run：它在 tmpfs 上，开机后第一次启动（正好是用户点「开启」那一下）
+    # 时目录还不存在，此时 mkdir "$run/start.lock" 因父目录缺失返回 ENOENT，被
+    # 当成「已有别的实例在启动」空等 20 秒，然后 rm -rf 掉锁自己冲进去 —— 锁在
+    # 最需要它的时候恰好是个摆设（0.1.9 双内核事故的根因）。
+    ensure_run >/dev/null 2>&1
     if ! mkdir "$run/start.lock" 2>/dev/null; then
         local attempt=0
         while [ "$attempt" -lt 20 ]; do
@@ -850,8 +868,17 @@ start_runtime_locked() {
         sleep 1
     done
     if ! kill -0 "$pid" 2>/dev/null ||
-        ! has_listener "$controller_port" ||
-        ! has_listener "$mixed_port"; then
+        ! pid_listens "$pid" "$controller_port" ||
+        ! pid_listens "$pid" "$mixed_port"; then
+        # 自己没抢到端口：如果另一个实例正在正常服务，让它继续跑，只收掉自己。
+        # 绝不能走 stop_runtime —— 它的 kill_orphans 会把正在服务的那个一起杀掉。
+        other=$(pidof mihomo 2>/dev/null | tr ' ' '\n' | grep -v "^$pid$" | head -n 1)
+        if [ -n "$other" ] && pid_listens "$other" "$mixed_port"; then
+            kill -9 "$pid" 2>/dev/null
+            printf '%s\n' "$other" > "$run/pid"
+            log_plugin 警告 "并发启动：内核已由 PID $other 接管，本次实例退出"
+            return 0
+        fi
         log_plugin 错误 "内核进程异常退出，最后输出："
         tail -n 5 "$service_log" >> "$plugin_log" 2>/dev/null
         stop_runtime
