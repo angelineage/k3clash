@@ -131,6 +131,12 @@ body.k3-page { background-color: #21333e; }
 .endpoint-card { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 7px 9px; background: var(--inset); border: 1px solid var(--line); border-radius: 5px; }
 .endpoint-card dt { color: var(--muted); font-size: 12px; }
 .endpoint-card dd { margin: 0; color: var(--metric-value); font: 13px Consolas, monospace; font-weight: 700; overflow-wrap: anywhere; }
+#endpoint-geo { cursor: pointer; user-select: none; border-radius: 4px; transition: background .15s, color .15s; }
+#endpoint-geo:hover { background: #354a54; color: var(--accent); }
+#endpoint-geo:active { background: #2a3c44; }
+#endpoint-geo.busy { cursor: progress; color: var(--accent); animation: geo-pulse 1.2s ease-in-out infinite; }
+@keyframes geo-pulse { 50% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) { #endpoint-geo.busy { animation: none; } }
 .k3-panel .k3-brand .toggle { display: flex; align-items: center; gap: 6px; margin: 0 0 0 6px; white-space: nowrap; }
 .k3-tabs { display: flex; align-items: center; gap: 4px; margin: 0 0 12px; padding: 0 2px; border-bottom: 1px solid var(--line); }
 .k3-tabs button {
@@ -258,7 +264,7 @@ section[aria-labelledby="workmode-title"] { padding: 10px 12px; }
     <script src="/popup.js"></script>
     <script src="/js/jquery.js"></script>
     <script src="/form.js"></script>
-    <script defer src="/res/k3clash-ui.js?v=0.1.10"></script>
+    <script defer src="/res/k3clash-ui.js?v=0.1.11"></script>
 </head>
 <body class="k3-page">
 <div id="TopBanner"></div>

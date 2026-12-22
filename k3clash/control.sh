@@ -23,6 +23,9 @@ rules_proxy=$data/rules-proxy
 chn_list=$data/china_ip_list.txt
 chn_time=$data/china_ip_list.time
 chn_set=k3clash_chn
+# UI 直连名单里的 IP/CIDR：内核直通 ipset。在 TCP REDIRECT 之前 RETURN，
+# 让这些目标根本不进 mihomo（用户态 IP-CIDR 规则仅作 SOCKS 模式兜底）。
+direct_set=k3clash_direct
 # 规则数据库版本记录（由独立脚本 geo-update.sh 维护）
 geo_ver=$data/geo-version
 geo_check=$data/geo-lastcheck
@@ -666,6 +669,79 @@ chn_ipset_load() {
     return 0
 }
 
+# 从 UI 直连名单构建内核直通 ipset。名单里两种条目都直通：
+#   IP / CIDR（整行或 IP-CIDR,... 表达式） → 直接进 ipset
+#   域名（整行或 DOMAIN(-SUFFIX),... 表达式）→ 用上游 DNS 解析 A 记录，
+#       把解析出的 IPv4 也进 ipset；DNS 会变，watch 每分钟刷新（见下）。
+# 这样 UI 白名单里手动加的 IP 或网址都在内核层 RETURN，不进 mihomo。
+direct_ipset_load() {
+    local dns tmp
+    # 旧版本可能用不同的 maxelem 建过同名 set；-exist create 遇到几何不一致会
+    # 直接失败。先销毁重建，确保参数一致（销毁期间的短暂空窗无害，随后立即灌入）。
+    ipset destroy "$direct_set" 2>/dev/null || :
+    ipset -exist create "$direct_set" hash:net family inet maxelem 4096 2>/dev/null || return 1
+    tmp=$run/direct-ipset.$$
+    # 上游内网 DNS（与 dns_split 的国内 DNS 同源）；解析域名用，确保拿到真实 IP
+    dns=$(nvram get wan0_dns 2>/dev/null | awk '{print $1}')
+    case "$dns" in ''|*[!0-9.]*) dns=192.18.1.11 ;; esac
+    {
+        # 1) IP / CIDR 条目
+        awk -v s="$direct_set" '
+            {
+                line=$0; sub(/\r$/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line=="" || line ~ /^#/) next
+                net=""
+                if (line ~ /^IP-CIDR,/) { split(line, a, ","); net=a[2] }
+                else if (line ~ /^[0-9]/ && line !~ /,/) { net=line }
+                if (net ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) print "add", s, net
+            }
+        ' "$rules_direct" 2>/dev/null
+        # 2) 域名条目 → 解析 A 记录 → IPv4
+        awk '
+            {
+                line=$0; sub(/\r$/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line=="" || line ~ /^#/) next
+                host=""
+                if (line ~ /^DOMAIN-SUFFIX,/ || line ~ /^DOMAIN,/) { split(line, a, ","); host=a[2] }
+                else if (line !~ /,/ && line !~ /^[0-9]/ && line ~ /\./) { host=line }
+                if (host != "") print host
+            }
+        ' "$rules_direct" 2>/dev/null | sort -u | while IFS= read -r host; do
+            [ -n "$host" ] || continue
+            busybox nslookup "$host" "$dns" 2>/dev/null |
+                awk '/^Name:/{f=1;next} f && /^Address [0-9]+:/{print $3}' |
+                grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' |
+                awk -v s="$direct_set" '{print "add", s, $1}'
+        done
+    } > "$tmp" 2>/dev/null
+    # 先清空再加：名单里删掉的网段/IP 不能残留在内核直通里
+    ipset flush "$direct_set" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    if [ -s "$tmp" ]; then
+        ipset -exist restore < "$tmp" 2>/dev/null
+        rc=$?
+        rm -f "$tmp"
+        [ "$rc" = 0 ] || return 1
+    else
+        rm -f "$tmp"
+    fi
+    return 0
+}
+
+# 每 5 分钟刷新一次名单里域名的解析结果（DNS 变化/续期后仍直通）。
+# 由 watch 每分钟调用，内部用时间戳节流，不解析时零开销。
+direct_ipset_refresh() {
+    local now ts
+    now=$(date +%s)
+    ts=$(cat "$run/direct-refresh.time" 2>/dev/null)
+    case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+    [ $((now - ts)) -ge 300 ] || return 0
+    direct_ipset_load || return 1
+    printf '%s\n' "$now" > "$run/direct-refresh.time"
+    return 0
+}
+
 fw_add() {
     local lan cidr lan_ip
     lan=$(fw_lan)
@@ -689,6 +765,13 @@ fw_add() {
         else
             log_plugin 警告 "大陆绕过：ipset 加载失败，本次 TCP 全量进内核"
         fi
+    fi
+    # UI 直连名单里的 IP/CIDR：内核层直接 RETURN。必须在 TCP REDIRECT 之前，
+    # 否则包先进了 mihomo，用户态再判 DIRECT 也无法到达 WAN 侧同网段设备。
+    if direct_ipset_load; then
+        iptables -t nat -A "$fw_chain" -m set --match-set "$direct_set" dst -j RETURN || return 1
+    else
+        log_plugin 警告 "直连名单：ipset 加载失败，名单 IP 本次仍会进入内核代理"
     fi
     iptables -t nat -A "$fw_chain" -p tcp -j REDIRECT --to-ports "$redir_port" || return 1
     iptables -t nat -A "$fw_chain" -p udp --dport 53 -j REDIRECT --to-ports "$dns_port" || return 1
@@ -1625,6 +1708,10 @@ case "$action" in
         if running; then
             if [ "$(runtime_mode)" = gateway ] && ! fw_present; then
                 fw_add || :
+            fi
+            # UI 直连名单里域名的解析结果会变，定期刷新内核直通 ipset
+            if [ "$(runtime_mode)" = gateway ] && fw_present; then
+                direct_ipset_refresh || :
             fi
             # 规则库自动检查：每 7 天由独立脚本后台执行，失败不影响运行
             if [ -x "$geo_script" ] && [ ! -f "$run/geo-update.lock" ]; then

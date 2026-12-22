@@ -71,6 +71,7 @@
     }
 
     let status = null;
+    let geoBusyLocal = false;
 
     function modeLabel(value) {
         return { auto: "自动", socks: "仅 SOCKS", gateway: "网关透明代理" }[value] || value;
@@ -144,14 +145,15 @@
             const gdate = geo.date || "—";
             const gip = Number(geo.geoip || 0);
             const gsite = Number(geo.geosite || 0);
-            const busy = geo.busy === true;
+            const busy = geoBusyLocal || geo.busy === true;
             geoNode.textContent = busy
-                ? "检查更新中…"
+                ? "已按下 · 检查更新中…"
                 : (gdate + (gip || gsite ? " · IP " + gip + " / 域 " + gsite : ""));
             geoNode.title = busy
                 ? "规则库正在后台更新，请稍候"
                 : "点击检查更新（当前版本 " + gdate + "）";
             geoNode.dataset.busy = busy ? "1" : "0";
+            geoNode.classList.toggle("busy", busy);
         }
 
         const isRouter = status.router_mode === "gateway";
@@ -843,17 +845,36 @@
         const geoNode = element("endpoint-geo");
         if (geoNode) {
             const geoUpdate = async () => {
-                if (geoNode.dataset.busy === "1") {
+                if (geoBusyLocal || geoNode.dataset.busy === "1") {
                     feedback("规则库正在更新中，请稍候。");
                     return;
                 }
-                busy("正在检查规则库更新…");
+                // 按下即变色并显示执行状态，不等待后端返回
+                geoBusyLocal = true;
+                geoNode.classList.add("busy");
+                geoNode.dataset.busy = "1";
+                geoNode.textContent = "已按下 · 检查更新中…";
+                geoNode.title = "规则库正在后台更新，请稍候";
+                busy("已按下「规则数据库」，正在检查更新…");
                 try {
-                    const data = await rpc("geo-update");
-                    feedback("已在后台检查规则库更新，请稍后查看日志与版本日期。");
-                    await refresh();
+                    await rpc("geo-update");
+                    // 后台脚本异步执行，轮询直到锁释放；至少等 1.5s 避开建锁竞态
+                    const started = Date.now();
+                    const deadline = started + 180000;
+                    let idle = 0;
+                    while (Date.now() < deadline) {
+                        await new Promise(resolve => setTimeout(resolve, 1200));
+                        await refresh();
+                        const g = (status && status.geo) || {};
+                        if (g.busy === true) { idle = 0; }
+                        else if (Date.now() - started >= 1500 && ++idle >= 2) break;
+                    }
+                    feedback("规则库检查完成，请查看下方日志与版本日期。");
                 } catch (error) {
                     feedback("检查失败：" + error.message, true);
+                } finally {
+                    geoBusyLocal = false;
+                    geoNode.classList.remove("busy");
                     await refresh();
                 }
             };
